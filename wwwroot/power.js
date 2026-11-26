@@ -3,7 +3,7 @@
   const $ = id => document.getElementById(id);
   const labels = { shutdown: 'Shut down', restart: 'Restart', sleep: 'Sleep' };
   const actionNames = { shutdown: 'shutdown', restart: 'restart', sleep: 'sleep' };
-  let snapshot = null, selected = false, busy = false, loading = false, epoch = 0, serverOffset = 0, uncertain = false, fresh = false, operationError = null;
+  let snapshot = null, selected = false, busy = false, loading = false, foregroundLoad = false, epoch = 0, serverOffset = 0, uncertain = false, fresh = false, operationError = null, mutation = 0, refreshQueued = false;
   const terminal = { cancelled: 'Cancelled.', missed: 'The scheduled time was missed. Create a new task.', requested: 'Request accepted by Windows. The resulting PC state is unconfirmed.', unconfirmed: 'The power outcome is unconfirmed. It will not be retried.', failed: 'The power request failed.' };
   const storageKey = 'monitor-pc-power-request';
   const storedRequest = () => { try { return sessionStorage.getItem(storageKey); } catch { return null; } };
@@ -15,7 +15,7 @@
     $('pc-power-submit').disabled = !enabled || ($('pc-power-action').value === 'sleep' && !snapshot?.sleepSupported);
     for (const id of ['pc-power-action', 'pc-power-mode', 'pc-power-hours', 'pc-power-minutes', 'pc-power-at']) $(id).disabled = busy || !!active();
     $('pc-power-cancel').disabled = !window.monitorApp.connected || busy || !active() || !['pending', 'paused'].includes(active().state);
-    $('pc-power-refresh').disabled = !window.monitorApp.connected || loading || busy;
+    $('pc-power-refresh').disabled = !window.monitorApp.connected || foregroundLoad || busy;
     $('pc-power-dismiss').hidden = !uncertain;
   }
   function timing() {
@@ -50,11 +50,15 @@
     }
     controls();
   }
-  async function load() {
-    if (!window.monitorApp.connected || loading || busy) return;
-    const version = epoch; loading = true; controls();
+  async function load(background = false) {
+    if (!window.monitorApp.connected || busy) return;
+    // A manual or recovery refresh during a read runs as soon as that read settles.
+    if (loading) { if (!background) { refreshQueued = foregroundLoad = true; controls(); } return; }
+    const version = epoch, revision = mutation; loading = true; foregroundLoad = !background; controls();
+    // A read started before a submit or cancel describes the PC as it was.
+    const stale = () => version !== epoch || revision !== mutation;
     try {
-      const result = await window.monitorApp.api('pc-power'); if (version !== epoch) return;
+      const result = await window.monitorApp.api('pc-power'); if (stale()) return;
       snapshot = result; fresh = true; serverOffset = Date.parse(result.serverNowUtc) - Date.now();
       const requestId = storedRequest();
       if (requestId) {
@@ -63,8 +67,13 @@
         else { uncertain = true; $('pc-power-result').textContent = 'No matching task is visible yet. Refresh and check the PC; this request will not be resent.'; }
       }
       render();
-    } catch (error) { if (version === epoch) $('pc-power-note').textContent = error.message; }
-    finally { loading = false; controls(); if (version !== epoch && window.monitorApp.connected) load(); }
+    } catch (error) { if (!stale()) $('pc-power-note').textContent = error.message; }
+    finally {
+      const again = refreshQueued || stale();
+      loading = foregroundLoad = refreshQueued = false; controls();
+      // While a mutation is running, load() returns and the mutation's own read covers this.
+      if (again) load();
+    }
   }
   function newId() {
     if (window.crypto?.randomUUID) return window.crypto.randomUUID();
@@ -86,7 +95,7 @@
       when = 'at ' + request.localDateTime.replace('T', ' ') + ' (' + snapshot.timeZoneName + ')';
     }
     if (!confirm(labels[action] + ' ' + snapshot.pcName + ' ' + when + '?\n\nKeep Monitor Remote running. Phone access will end. Unsaved work may block shutdown or restart.')) return;
-    const version = epoch; busy = true; operationError = null; saveRequest(request.requestId); controls();
+    const version = epoch; mutation++; busy = true; operationError = null; saveRequest(request.requestId); controls();
     try {
       const result = await window.monitorApp.api('pc-power/tasks', request); if (version !== epoch) return;
       snapshot.current = result.task; serverOffset = Date.parse(result.serverNowUtc) - Date.now(); uncertain = false; saveRequest(null);
@@ -101,14 +110,14 @@
   });
   $('pc-power-cancel').onclick = async () => {
     const task = active(); if (!task || $('pc-power-cancel').disabled) return;
-    const version = epoch; busy = true; operationError = null; controls();
+    const version = epoch; mutation++; busy = true; operationError = null; controls();
     try {
       await window.monitorApp.api('pc-power/tasks/' + task.id + '/cancel', { revision: task.revision });
-      if (version === epoch) { snapshot.current = null; $('pc-power-result').textContent = 'Power task cancelled.'; }
+      if (version === epoch) { snapshot.current = null; $('pc-power-task').hidden = true; $('pc-power-result').textContent = 'Power task cancelled.'; }
     } catch (error) { if (version === epoch) { operationError = error.message; $('pc-power-result').textContent = operationError; } }
     finally { busy = false; controls(); if (version === epoch) await load(); }
   };
-  $('pc-power-refresh').onclick = load;
+  $('pc-power-refresh').onclick = () => load();
   $('pc-power-dismiss').onclick = () => {
     if (!confirm('Have you checked the PC and refreshed its power status? The previous request may have reached Windows. Dismissing this notice does not cancel it.')) return;
     saveRequest(null); uncertain = false; operationError = null; $('pc-power-result').textContent = 'Notice dismissed. No request was resent.'; controls();
@@ -121,7 +130,7 @@
     get pending() { return !!active() || uncertain; }
   };
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
-  setInterval(() => { if (selected && !document.hidden) load(); }, 2000);
+  setInterval(() => { if (selected && !document.hidden) load(true); }, 2000);
   setInterval(() => { if (selected && !document.hidden) countdown(); }, 1000);
   timing();
 })();

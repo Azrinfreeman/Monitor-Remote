@@ -30,6 +30,7 @@ function setup(script){
     receive(data){this.onmessage({data:typeof data==='object'&&!(data instanceof ArrayBuffer)?JSON.stringify(data):data});}
     close(){this.readyState=3;}
   }
+  if(script==='apps.js')window.audioUI={connection(){},tab(){}};
   const context=vm.createContext({document,window,console,URL,location:{href:'http://127.0.0.1:8765/',protocol:'http:'},WebSocket:Socket,Blob,TextDecoder,DataView,Date:class extends Date{static now(){return now;}},
     createImageBitmap:async()=>({width:1280,height:720,close(){}}),setTimeout(fn,ms){timers.set(++timerId,{fn,ms});return timerId;},clearTimeout:id=>timers.delete(id),setInterval(fn,ms){timers.set(++timerId,{fn,ms,interval:true});return timerId;},clearInterval:id=>timers.delete(id)});
   vm.runInContext(readFileSync(new URL('../wwwroot/'+script,import.meta.url),'utf8'),context);
@@ -38,6 +39,30 @@ function setup(script){
 const device=(id,direction='output',extra={})=>({id,name:id,direction,state:'active',supported:true,default:id==='speakers',communications:false,volume:50,muted:false,...extra});
 const audioSnapshot={revision:'r1',simulated:true,devices:[device('speakers'),device('headphones','output',{muted:true}),device('microphone','input'),device('unsupported','output',{supported:false,volume:null,muted:null})]};
 const copy=value=>JSON.parse(JSON.stringify(value));
+{
+  const ui=setup('audio.js'); ui.window.audioUI.tab(true);
+  assert(ui.elements['audio-refresh'].disabled, 'initial load shows busy controls');
+  ui.calls[0].reply(copy(audioSnapshot)); await tick();
+  const slider=ui.document.getElementById('volume-device-speakers');
+  for (let i=0;i<3;i++) {
+    ui.fire(1000);
+    for (const id of ['audio-refresh','audio-all-apply','audio-all-mute','audio-all-unmute']) assert.equal(ui.elements[id].disabled,false,'background polls keep buttons stable');
+    ui.calls.at(-1).reply(copy(audioSnapshot)); await tick();
+    assert.equal(ui.document.getElementById('volume-device-speakers'),slider,'polling preserves slider identity');
+  }
+  ui.fire(1000); const poll=ui.calls.at(-1);
+  ui.elements['audio-all-mute'].onclick(); const write=ui.calls.at(-1);
+  assert.equal(write.path,'audio/outputs/mute','bulk action works during a background poll');
+  assert(ui.elements['audio-all-mute'].disabled,'actual mutations still lock controls');
+  write.reply({simulated:true,results:[{id:'speakers',confirmed:true,device:device('speakers','output',{muted:true})}]}); await tick();
+  poll.reply(copy(audioSnapshot)); await tick();
+  assert.equal(slider.parent.children[3].textContent,'Unmute','late poll cannot undo mutation readback');
+  ui.elements['audio-refresh'].onclick(); assert(ui.elements['audio-refresh'].disabled,'manual refresh still shows busy state');
+  ui.calls.at(-1).reply(copy(audioSnapshot)); await tick();
+  ui.app.connected=false; ui.window.audioUI.connection('offline');
+  assert(ui.elements['audio-all-mute'].disabled,'offline controls remain disabled');
+  console.log('PASS: audio polling keeps buttons stable, allows bulk actions and ignores stale readback');
+}
 {
   const ui=setup('audio.js');ui.window.audioUI.tab(true);ui.calls[0].reply(copy(audioSnapshot));await tick();
   const slider=ui.document.getElementById('volume-device-headphones'), pc=ui.document.getElementById('volume-pc-speakers');
@@ -56,6 +81,32 @@ const copy=value=>JSON.parse(JSON.stringify(value));
   ui.elements['audio-all-apply'].onclick();const bulk=ui.calls.at(-1);assert.deepEqual([...bulk.data.deviceIds],['speakers','headphones','unsupported']);
   bulk.reply({simulated:true,results:[{id:'speakers',confirmed:true,device:device('speakers','output',{volume:30})},{id:'headphones',confirmed:true,device:device('headphones','output',{volume:30})},{id:'unsupported',confirmed:false,error:'Unsupported device'}]});await tick();assert.match(ui.elements['audio-all-note'].textContent,/2 of 3/);assert.match(ui.document.getElementById('volume-note-device-unsupported').textContent,/Unsupported/);
   console.log('PASS: audio latest intent, preserved mute, sibling serialization, failure readback, reconnect without replay, unsupported devices and output-only partial results');
+}
+{
+  const ui=setup('audio.js');ui.window.audioUI.tab(true);ui.calls[0].reply(copy(audioSnapshot));await tick();
+  const slider=ui.document.getElementById('volume-device-speakers'), mute=slider.parent.children[3];
+  ui.fire(1000);let stale=ui.calls.at(-1);mute.onclick();ui.calls.at(-1).fail(Error('Outcome unknown'));await tick();
+  ui.elements['audio-refresh'].onclick();assert(ui.elements['audio-refresh'].disabled);let count=ui.calls.length;
+  stale.reply(copy(audioSnapshot));await tick();
+  assert.equal(ui.calls.length,count+1,'refresh during a poll reads again');assert.equal(ui.calls.at(-1).path,'audio/devices');
+  assert(ui.elements['audio-refresh'].disabled);ui.calls.at(-1).reply(copy(audioSnapshot));await tick();assert(!ui.elements['audio-refresh'].disabled);
+  ui.fire(1000);stale=ui.calls.at(-1);count=ui.calls.length;ui.elements['audio-refresh'].onclick();stale.fail(Error('Audio controller busy'));await tick();
+  assert.equal(ui.calls.length,count+1,'queued refresh survives a failed poll');ui.calls.at(-1).reply(copy(audioSnapshot));await tick();
+  ui.fire(1000);stale=ui.calls.at(-1);slider.value=70;slider.listeners.input();stale.fail(Error('Audio controller busy'));await tick();ui.fire(180);
+  assert.equal(ui.calls.at(-1).data?.value,70,'stale poll failure cannot discard a slider drag');
+  console.log('PASS: audio refresh is never dropped and stale poll failures keep slider input');
+}
+{
+  const ui=setup('apps.js');
+  const session=volume=>({revision:'r1',simulated:true,sessions:[{id:'game',name:'Game',deviceName:'Speakers',active:true,volume,muted:false}]});
+  ui.window.audioUI.tab(true);ui.calls[0].reply(session(50));await tick();
+  const slider=ui.document.getElementById('app-volume-game');
+  ui.fire(2000);let stale=ui.calls.at(-1);slider.value=80;slider.listeners.input();ui.fire(180);
+  ui.calls.at(-1).reply({confirmed:true,simulated:true,session:session(80).sessions[0]});await tick();
+  stale.reply(session(50));await tick();assert.equal(Number(slider.value),80,'late poll cannot undo app volume');
+  ui.fire(2000);stale=ui.calls.at(-1);const count=ui.calls.length;ui.elements['apps-refresh'].onclick();stale.reply(session(80));await tick();
+  assert.equal(ui.calls.length,count+1,'refresh during an app poll reads again');
+  console.log('PASS: app audio ignores stale polls and keeps manual refresh');
 }
 const displaySnapshot={revision:'layout',displays:[{id:'left',name:'Left display',x:-1920,y:0,width:1920,height:1080}]};
 function frame(){const header=new TextEncoder().encode(JSON.stringify({version:1,sequence:1,revision:'layout',width:1280,height:720,nativeWidth:1920,nativeHeight:1080,x:-1920,y:0,cursorVisible:false}));const bytes=new Uint8Array(4+header.length+2);new DataView(bytes.buffer).setInt32(0,header.length,true);bytes.set(header,4);bytes.set([255,216],4+header.length);return bytes.buffer;}

@@ -28,6 +28,57 @@ const task = (requestId='previous') => ({id:'task-id', requestId, action:'shutdo
 async function load(ui, state=snapshot()) { ui.window.powerUI.tab(true); ui.requests.at(-1).resolve(state); await tick(); }
 
 {
+  const ui=setup(); await load(ui);
+  for (let i=0;i<3;i++) {
+    ui.timers.find(t=>t.ms===2000).fn();
+    assert.equal(ui.get('pc-power-refresh').disabled,false,'background polling must not flash the refresh button');
+    ui.requests.at(-1).resolve(snapshot()); await tick();
+  }
+  ui.get('pc-power-refresh').onclick();
+  assert(ui.get('pc-power-refresh').disabled,'manual refresh shows busy state');
+  const count=ui.requests.length; ui.timers.find(t=>t.ms===2000).fn();
+  assert.equal(ui.requests.length,count,'polling does not overlap an active read');
+  ui.requests.at(-1).resolve(snapshot()); await tick();
+  ui.app.connected=false; ui.window.powerUI.connection('offline');
+  assert(ui.get('pc-power-refresh').disabled);
+  console.log('PASS: power polling keeps refresh stable while manual loading and offline states remain visible');
+}
+
+const poll = ui => { ui.timers.find(t=>t.ms===2000).fn(); return ui.requests.at(-1); };
+const submit = ui => ui.get('pc-power-form').listeners.submit({preventDefault(){}});
+// Poll settles while the POST is still in flight, successfully or not.
+for (const settle of [r=>r.resolve(snapshot()), r=>r.reject(Error('Stale read failed'))]) {
+  const ui=setup(); await load(ui); const stale=poll(ui), sending=submit(ui), post=ui.requests.at(-1), note=ui.get('pc-power-note').textContent;
+  settle(stale); await tick();
+  assert(ui.get('pc-power-dismiss').hidden,'stale poll cannot mark an in-flight request uncertain');
+  assert.doesNotMatch(ui.get('pc-power-result').textContent,/No matching task/); assert.equal(ui.get('pc-power-note').textContent,note);
+  const accepted=task(post.data.requestId); post.resolve({task:accepted,serverNowUtc:new Date().toISOString()}); await tick();
+  ui.requests.at(-1).resolve({...snapshot(),current:accepted}); await sending;
+}
+// Poll settles after the POST: it is ignored and a fresh read follows.
+for (const lost of [false,true]) {
+  const ui=setup(); await load(ui); const stale=poll(ui), sending=submit(ui), post=ui.requests.at(-1), accepted=task(post.data.requestId);
+  if (lost) post.reject(Error('Outcome unknown')); else post.resolve({task:accepted,serverNowUtc:new Date().toISOString()});
+  await sending; const count=ui.requests.length; stale.resolve(snapshot()); await tick();
+  if (!lost) assert.equal(ui.get('pc-power-task').hidden,false,'stale poll cannot hide the new task and its Cancel button');
+  assert.equal(ui.requests.length,count+1,'a reconciling read follows the stale poll');
+  ui.requests.at(-1).resolve({...snapshot(),current:accepted}); await tick();
+  assert.equal(ui.get('pc-power-task').hidden,false); assert(ui.get('pc-power-dismiss').hidden); assert.equal(ui.storage.size,0);
+}
+{
+  const ui=setup(); await load(ui,{...snapshot(),current:task()}); const stale=poll(ui);
+  const cancelling=ui.get('pc-power-cancel').onclick(); ui.requests.at(-1).resolve({}); await cancelling;
+  stale.resolve({...snapshot(),current:task()}); await tick();
+  assert.equal(ui.window.powerUI.pending,false,'stale poll cannot restore a cancelled task'); assert(ui.get('pc-power-task').hidden); assert.equal(ui.requests.at(-1).path,'pc-power');
+  ui.requests.at(-1).resolve(snapshot()); await tick();
+  const slow=poll(ui), count=ui.requests.length; ui.get('pc-power-refresh').onclick();
+  assert(ui.get('pc-power-refresh').disabled,'refresh during a poll shows busy state'); assert.equal(ui.requests.length,count);
+  slow.resolve(snapshot()); await tick(); assert.equal(ui.requests.length,count+1,'queued refresh reads again'); assert(ui.get('pc-power-refresh').disabled);
+  ui.requests.at(-1).resolve(snapshot()); await tick(); assert(!ui.get('pc-power-refresh').disabled); assert.equal(ui.requests.length,count+1);
+  console.log('PASS: in-flight power polls cannot undo submit or cancel, and manual refresh is never dropped');
+}
+
+{
   const ui = setup(); await load(ui, {...snapshot(),allowPower:false}); assert(ui.get('pc-power-submit').disabled);
   ui.get('pc-power-refresh').onclick(); ui.requests.at(-1).resolve(snapshot()); await tick();
   assert(!ui.get('pc-power-submit').disabled);
