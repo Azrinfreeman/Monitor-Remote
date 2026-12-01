@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Security.Cryptography;
 
+sealed class ManagementCommandException(string message) : Exception(message);
 sealed class ServerController : IDisposable {
     Process? process;
     OwnedJob? job;
@@ -10,7 +11,7 @@ sealed class ServerController : IDisposable {
     public event Action? Exited;
     internal string PipeName => pipe;
     public string ServerPath => Path.Combine(AppContext.BaseDirectory, "server", "MonitorRemote.exe");
-    public async Task<ManagementReply> Start(int port) {
+    public async Task<ManagementReply> Start(int port, Preferences? prefs = null) {
         if (Running) return await Send("status");
         Dispose();
         if (!File.Exists(ServerPath)) throw new FileNotFoundException("Bundled server missing. Run package.ps1 and launch the packaged desktop app.", ServerPath);
@@ -23,6 +24,13 @@ sealed class ServerController : IDisposable {
         info.ArgumentList.Add("--contentRoot");
         info.ArgumentList.Add(Path.GetDirectoryName(ServerPath)!);
         info.Environment["MONITOR_PORT"] = port.ToString();
+        if (!string.IsNullOrWhiteSpace(prefs?.TlsCertificatePath)) {
+            info.Environment["MONITOR_TLS_CERT"] = prefs.TlsCertificatePath;
+            info.Environment["MONITOR_TLS_PASSWORD"] = prefs.TlsCertificatePassword ?? "";
+            info.Environment["MONITOR_TLS_PORT"] = prefs.TlsPort.ToString();
+            info.Environment["MONITOR_ALLOW_HTTP"] = prefs.AllowPlainHttp ? "1" : "0";
+        }
+        if (!string.IsNullOrWhiteSpace(prefs?.AllowedHosts)) info.Environment["MONITOR_ALLOWED_HOSTS"] = prefs.AllowedHosts;
         info.Environment["MONITOR_MANAGEMENT_PIPE"] = pipe;
         info.Environment["MONITOR_MANAGEMENT_SECRET"] = secret;
         // The child waits for job assignment before it can create workers.
@@ -65,7 +73,8 @@ sealed class ServerController : IDisposable {
         await client.ConnectAsync(timeout.Token);
         await ManagementProtocol.Write(client, new ManagementRequest(1, secret, command), timeout.Token);
         var reply = await ManagementProtocol.Read<ManagementReply>(client, timeout.Token);
-        if (reply.Version != 1 || reply.Error != null) throw new IOException(reply.Error ?? "Unsupported management response.");
+        if (reply.Version != 1) throw new IOException("Unsupported management response.");
+        if (reply.Error != null) throw new ManagementCommandException(reply.Error);
         return reply;
     }
     public async Task Stop() {

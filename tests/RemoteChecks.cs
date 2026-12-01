@@ -7,6 +7,11 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 
+if (args.FirstOrDefault() == "--power-probe-host") {
+    using var stop = new CancellationTokenSource();
+    var probe = WindowsPcPower.ProbeOwnership(stop.Token, id => { Console.WriteLine(id); Console.Out.Flush(); });
+    await Console.In.ReadLineAsync(); stop.Cancel(); await probe; return;
+}
 if (args.FirstOrDefault() == "--read-audio") {
     Environment.SetEnvironmentVariable("MONITOR_DEMO", null);
     using var audio = new AudioControlService();
@@ -75,6 +80,53 @@ await using (var fixture = await Fixture.Start(serverPath)) {
     var result = await fixture.Post("/api/audio/devices/demo-headphones/volume", new { value = 20, revision });
     var response = await result.Content.ReadFromJsonAsync<JsonElement>();
     Check(response.GetProperty("confirmed").GetBoolean() && response.GetProperty("results")[0].GetProperty("device").GetProperty("muted").GetBoolean(), "volume write confirmed and mute preserved");
+    await fixture.Management("sound:on");
+    using (var quiet = fixture.Socket()) {
+        await quiet.ConnectAsync(fixture.SocketUrl("../audio/stream?mutePc=1&format=pcm16"), CancellationToken.None);
+        var firstPcm = await Fixture.ReceiveBytes(quiet);
+        var nextPcm = await Fixture.ReceiveBytes(quiet);
+        Check(firstPcm.Length == 9 + 960 * 2 * 2 && firstPcm[0] == 2 && BitConverter.ToUInt32(firstPcm, 1) == 0 && BitConverter.ToUInt32(nextPcm, 1) == 1 && BitConverter.ToUInt32(nextPcm, 5) == 960, "PCM fallback carries complete ordered 48 kHz stereo frames");
+        Check(BitConverter.ToInt16(firstPcm, 9 + 24 * 4) > 7000 && BitConverter.ToInt16(firstPcm, 9 + 24 * 4) == BitConverter.ToInt16(firstPcm, 11 + 24 * 4), "PCM fallback carries signed little-endian stereo sound samples");
+        var during = await fixture.Http.GetFromJsonAsync<AudioSnapshot>("/api/audio/devices", RemoteProtocol.Json);
+        Check(during!.Devices.First(d => d.Id == "demo-speakers").Muted == true, "listening can mute the PC speakers");
+        await quiet.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
+    }
+    var restored = false;
+    for (var i = 0; i < 40 && !restored; i++) {
+        await Task.Delay(50);
+        var after = await fixture.Http.GetFromJsonAsync<AudioSnapshot>("/api/audio/devices", RemoteProtocol.Json);
+        restored = after!.Devices.First(d => d.Id == "demo-speakers").Muted == false;
+    }
+    Check(restored, "PC speakers are unmuted again when listening ends");
+    await fixture.Management("sound:off");
+    var apps = await fixture.Http.GetFromJsonAsync<AudioSessionSnapshot>("/api/audio/sessions", RemoteProtocol.Json);
+    Check(apps?.Sessions.Length == 3 && apps.Simulated, "synthetic application sessions listed without touching real apps");
+    Check((await fixture.Post("/api/audio/sessions/demo-browser/volume", new { value = 101, revision = apps!.Revision })).StatusCode == HttpStatusCode.BadRequest, "application volume validation");
+    Check((await fixture.Post("/api/audio/sessions/demo-browser/volume", new { value = 10, revision = "old" })).StatusCode == HttpStatusCode.Conflict, "stale application list rejected");
+    Check((await fixture.Post("/api/audio/sessions/missing/volume", new { value = 10, revision = apps.Revision })).StatusCode == HttpStatusCode.NotFound, "ended application session rejected");
+    var appResult = await (await fixture.Post("/api/audio/sessions/demo-browser/volume", new { value = 12, revision = apps.Revision })).Content.ReadFromJsonAsync<JsonElement>();
+    Check(appResult.GetProperty("confirmed").GetBoolean() && appResult.GetProperty("session").GetProperty("volume").GetDouble() == 12, "application volume applied with readback");
+    appResult = await (await fixture.Post("/api/audio/sessions/demo-music/mute", new { muted = true, revision = apps.Revision })).Content.ReadFromJsonAsync<JsonElement>();
+    Check(appResult.GetProperty("confirmed").GetBoolean() && appResult.GetProperty("session").GetProperty("volume").GetDouble() == 35, "application mute keeps its volume");
+    foreach (var format in new[] { "", "?format=pcm16" }) {
+        using var soundDenied = fixture.Socket();
+        var refused = false; try { await soundDenied.ConnectAsync(fixture.SocketUrl("../audio/stream" + format), CancellationToken.None); } catch (WebSocketException) { refused = true; }
+        Check(refused, "sound stream refused until sound permission is enabled");
+    }
+    await fixture.Management("sound:on");
+    using (var listen = fixture.Socket()) {
+        await listen.ConnectAsync(fixture.SocketUrl("../audio/stream"), CancellationToken.None);
+        var first = await Fixture.ReceiveBytes(listen); var second = await Fixture.ReceiveBytes(listen);
+        var decoder = Concentus.OpusCodecFactory.CreateDecoder(48000, 2); var pcm = new short[960 * 2];
+        var samples = decoder.Decode(second.AsSpan(9), pcm, 960);
+        Check(first[0] == 1 && BitConverter.ToUInt32(first, 1) == 0 && BitConverter.ToUInt32(second, 1) == 1 && BitConverter.ToUInt32(second, 5) == 960, "sound packets carry ordered sequence and timestamps");
+        Check(samples == 960 && pcm.Any(x => Math.Abs(x) > 500), "sound packets decode as Opus audio");
+        using var second_ = fixture.Socket(); var busy = false; try { await second_.ConnectAsync(fixture.SocketUrl("../audio/stream"), CancellationToken.None); } catch (WebSocketException) { busy = true; }
+        Check(busy, "only one sound listener at a time");
+        await fixture.Management("sound:off");
+        var soundEnded = false; try { for (var i = 0; i < 200 && !soundEnded; i++) { var data = await Fixture.ReceiveBytes(listen); if (data.Length > 0 && data[0] == (byte)'{') soundEnded = true; } } catch (Exception e) when (e is WebSocketException or Exception) { soundEnded = true; }
+        Check(soundEnded, "turning sound permission off ends the stream");
+    }
     result = await fixture.Post("/api/audio/outputs/volume", new { value = 33, revision, deviceIds = new[] { "demo-speakers", "demo-headphones", "demo-unsupported" } });
     response = await result.Content.ReadFromJsonAsync<JsonElement>();
     Check(!response.GetProperty("confirmed").GetBoolean() && response.GetProperty("results").GetArrayLength() == 3 && response.GetProperty("results")[0].GetProperty("confirmed").GetBoolean(), "bulk audio partial failure reported per endpoint");
@@ -149,16 +201,54 @@ await using (var fixture = await Fixture.Start(serverPath)) {
     var ended = JsonSerializer.Deserialize<JsonElement>(await Fixture.ReceiveBytes(oversized));
     Check(ended.GetProperty("type").GetString() == "ended" && !(await fixture.Management("status")).RemoteState!.Contains("active"), "oversized control message terminates its session");
 }
-Console.WriteLine($"PASS: {checks} checks. No real desktop capture, input injection or audio changes.");
+Check(PairingState.IsLan(System.Net.IPAddress.Parse("192.168.1.9")) && PairingState.IsLan(System.Net.IPAddress.Loopback) && !PairingState.IsLan(System.Net.IPAddress.Parse("100.64.1.2")) && !PairingState.IsLan(System.Net.IPAddress.Parse("8.8.8.8")), "Tailnet and public peers are not treated as LAN");
+var events = new List<string>();
+var remotePairing = new PairingState(clock, events.Add);
+Check(remotePairing.PairRemote("100.64.1.2", "000000", "phone", out _) == 401, "Remote wrong code is rejected");
+Check(remotePairing.PairRemote("100.64.1.2", remotePairing.Status().Code!, "phone", out var requestId) == 202 && requestId != null, "Remote correct code only opens an approval request");
+Check(remotePairing.Poll(requestId!, "100.64.1.2", out var early) == 202 && early == null, "Remote client waits while unapproved");
+Check(remotePairing.Poll(requestId!, "100.64.1.3", out _) == 404, "Approval request is bound to the requesting address");
+string? remoteToken = null;
+Check(remotePairing.Decide(requestId!, true) && remotePairing.Poll(requestId!, "100.64.1.2", out remoteToken) == 200 && remotePairing.Valid(remoteToken!), "Approval issues a session once");
+Check(remotePairing.Poll(requestId!, "100.64.1.2", out _) == 404, "Approved request cannot be reused");
+var view = remotePairing.Status().Sessions!.Single();
+Check(view.Remote && view.Expires - view.Started == PairingState.RemoteLifetime, "Remote sessions use the shorter lifetime");
+Check(remotePairing.RevokeSession(view.Id) && !remotePairing.Valid(remoteToken!), "Single session revoke works");
+remotePairing.PairRemote("100.64.9.9", remotePairing.Status().Code!, "x", out var denyId);
+Check(remotePairing.Decide(denyId!, false) && remotePairing.Poll(denyId!, "100.64.9.9", out _) == 403, "Denied request is refused");
+for (var i = 0; i < 5; i++) remotePairing.PairRemote("100.64.7.7", "000000", "x", out _);
+Check(remotePairing.PairRemote("100.64.7.7", remotePairing.Status().Code!, "x", out _) == 429, "Remote pairing locks out after five failures");
+Check(events.Any(e => e.StartsWith("approved")) && events.Any(e => e.StartsWith("denied")) && !events.Any(e => e.Contains(remoteToken!)), "Audit records decisions and no tokens");
+Check(PairingState.PeerAllowed(System.Net.IPAddress.Parse("192.168.1.20"), false) && PairingState.PeerAllowed(System.Net.IPAddress.IPv6Loopback, false) && PairingState.PeerAllowed(System.Net.IPAddress.Parse("::ffff:10.0.0.5"), false), "local-only policy accepts the PC and private-network devices");
+Check(!PairingState.PeerAllowed(System.Net.IPAddress.Parse("8.8.8.8"), false) && !PairingState.PeerAllowed(System.Net.IPAddress.Parse("100.64.1.2"), false) && !PairingState.PeerAllowed(null, false), "local-only policy refuses internet, tailnet and unknown peers");
+Check(PairingState.PeerAllowed(System.Net.IPAddress.Parse("100.64.1.2"), true), "remote access stays an explicit opt-in");
+var adapt = new AdaptiveQuality("clear");
+for (var i = 0; i < 4; i++) adapt.Observe(TimeSpan.FromMilliseconds(300));
+Check(adapt.Current == "balanced" && adapt.Reduced, "slow frame delivery steps quality down");
+for (var i = 0; i < 12; i++) adapt.Observe(TimeSpan.FromMilliseconds(300));
+Check(adapt.Current == "low", "quality never drops below low");
+for (var i = 0; i < 200; i++) adapt.Observe(TimeSpan.FromMilliseconds(5));
+Check(adapt.Current == "clear" && !adapt.Reduced, "healthy link restores the chosen quality, never above it");
+var capped = new AdaptiveQuality("balanced"); for (var i = 0; i < 300; i++) capped.Observe(TimeSpan.FromMilliseconds(5));
+Check(capped.Current == "balanced", "adaptive quality does not exceed the requested level");
+var tlsOff = new TlsSettings(_ => null);
+Check(!tlsOff.Enabled && tlsOff.AllowPlainHttp && tlsOff.HostAllowed("192.168.1.5") && tlsOff.HostAllowed("localhost") && !tlsOff.HostAllowed("8.8.8.8") && !tlsOff.HostAllowed("phone.ts.net"), "TLS off keeps the private-address host rule");
+var tlsHosts = new TlsSettings(k => k == "MONITOR_ALLOWED_HOSTS" ? "Phone.Example.ts.net, bad!host" : null);
+Check(tlsHosts.HostAllowed("phone.example.ts.net") && !tlsHosts.HostAllowed("evil.example") && tlsHosts.AllowedHosts.Length == 1, "Allowed hostnames are explicit and validated");
+await PowerChecks.Run(serverPath);
+Console.WriteLine($"PASS: {checks} remote/audio checks plus PC power checks. No real desktop capture, input injection, audio changes or PC power actions.");
 
 sealed class CheckClock : TimeProvider { public DateTimeOffset Now = DateTimeOffset.UtcNow; public override DateTimeOffset GetUtcNow() => Now; }
 sealed class Fixture : IAsyncDisposable {
     readonly Process process;
     readonly string pipe, secret;
+    readonly string powerPath;
     readonly CookieContainer cookies = new();
     public readonly HttpClient Http;
-    Fixture(Process process, string pipe, string secret, int port) {
+    public string MuteMarkerPath => Path.Combine(Path.GetDirectoryName(powerPath)!, "mute-marker.txt");
+    Fixture(Process process, string pipe, string secret, int port, string powerPath) {
         this.process = process; this.pipe = pipe; this.secret = secret;
+        this.powerPath = powerPath;
         Http = new(new HttpClientHandler { CookieContainer = cookies }) { BaseAddress = new($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(5) };
     }
     public static async Task<Fixture> Start(string serverPath) {
@@ -170,9 +260,12 @@ sealed class Fixture : IAsyncDisposable {
         info.ArgumentList.Add("--contentRoot"); info.ArgumentList.Add(Directory.GetCurrentDirectory());
         info.Environment["MONITOR_PORT"] = port.ToString(); info.Environment["MONITOR_DEMO"] = "1"; info.Environment["MONITOR_MANAGEMENT_PIPE"] = pipe; info.Environment["MONITOR_MANAGEMENT_SECRET"] = secret;
         info.Environment.Remove("MONITOR_LAUNCH_GATE");
+        var powerPath = Path.Combine(Path.GetTempPath(), "MonitorRemote-Checks-" + Guid.NewGuid().ToString("N"), "pc-power.json");
+        info.Environment["MONITOR_PC_POWER_FILE"] = powerPath;
+        info.Environment["MONITOR_MUTE_MARKER"] = Path.Combine(Path.GetDirectoryName(powerPath)!, "mute-marker.txt");
         var process = Process.Start(info)!;
         _ = process.StandardOutput.ReadToEndAsync(); _ = process.StandardError.ReadToEndAsync();
-        var fixture = new Fixture(process, pipe, secret, port);
+        var fixture = new Fixture(process, pipe, secret, port, powerPath);
         try {
             for (var i = 0; i < 50; i++) { try { if ((await fixture.Management("status")).Running) return fixture; } catch (Exception e) when (e is TimeoutException or OperationCanceledException or IOException) { } await Task.Delay(100); }
             throw new Exception("Test server failed to start.");
@@ -202,5 +295,7 @@ sealed class Fixture : IAsyncDisposable {
         using var timeout = new CancellationTokenSource(4000);
         try { await process.WaitForExitAsync(timeout.Token); } catch (OperationCanceledException) { if (!process.HasExited) process.Kill(true); await process.WaitForExitAsync(); }
         Http.Dispose(); process.Dispose();
+        var directory = Path.GetDirectoryName(powerPath)!;
+        if (Path.GetDirectoryName(directory) == Path.TrimEndingDirectorySeparator(Path.GetTempPath()) && Path.GetFileName(directory).StartsWith("MonitorRemote-Checks-") && Directory.Exists(directory)) Directory.Delete(directory, true);
     }
 }

@@ -1,12 +1,12 @@
 (() => {
   const $ = id => document.getElementById(id), app = window.monitorApp;
   const cards = new Map();
-  let snapshot = null, visible = false, generation = 0, reading = false, bulk = false, timer = null, suspended = false;
+  let snapshot = null, visible = false, generation = 0, reading = false, foregroundRead = false, editRevision = 0, refreshQueued = false, bulk = false, timer = null, suspended = false;
   const busy = () => bulk || [...cards.values()].some(c => c.running || c.pending !== null);
   function controls() {
-    $('audio-refresh').disabled = !app.connected || reading || busy();
+    $('audio-refresh').disabled = !app.connected || foregroundRead || busy();
     const outputs = snapshot?.devices.filter(d => d.direction === 'output' && d.state === 'active') || [];
-    for (const id of ['audio-all-apply', 'audio-all-mute', 'audio-all-unmute']) $(id).disabled = !app.connected || !outputs.length || busy() || reading || suspended;
+    for (const id of ['audio-all-apply', 'audio-all-mute', 'audio-all-unmute']) $(id).disabled = !app.connected || !outputs.length || busy() || foregroundRead || suspended;
     for (const card of cards.values()) {
       const unavailable = !app.connected || suspended || bulk || !card.device.supported || card.device.state !== 'active';
       const siblingBusy = [...cards.values()].some(other => other !== card && other.device.id === card.device.id && (other.running || other.pending !== null));
@@ -14,9 +14,9 @@
       card.mute.disabled = unavailable || siblingBusy || card.running || card.pending !== null || typeof card.device.muted !== 'boolean';
     }
   }
-  function schedule() { clearTimeout(timer); if (visible && !document.hidden && app.connected && !suspended) timer = setTimeout(read, 1000); }
+  function schedule() { clearTimeout(timer); if (visible && !document.hidden && app.connected && !suspended) timer = setTimeout(() => read(true), 1000); }
   function stop(clear = false) {
-    generation++; clearTimeout(timer); reading = false; suspended = true;
+    generation++; clearTimeout(timer); reading = foregroundRead = refreshQueued = false; suspended = true;
     for (const card of cards.values()) { clearTimeout(card.timer); card.pending = null; card.revision++; }
     if (clear) {
       for (const card of cards.values()) card.element.remove(); cards.clear(); snapshot = null;
@@ -35,7 +35,7 @@
     const card = { element, title, output, badges, slider, mute, note, device, pc, pending: null, timer: null, revision: 0, running: false, notice: null };
     slider.addEventListener('input', () => {
       if (slider.disabled) return;
-      card.revision++; card.pending = Number(slider.value); card.output.textContent = card.pending + '%'; card.note.textContent = 'Requested ' + card.pending + '%';
+      editRevision++; card.revision++; card.pending = Number(slider.value); card.output.textContent = card.pending + '%'; card.note.textContent = 'Requested ' + card.pending + '%';
       clearTimeout(card.timer); card.timer = setTimeout(() => write(card), 180); controls();
     });
     mute.onclick = () => { if (!mute.disabled) write(card, !card.device.muted); };
@@ -73,21 +73,30 @@
     $('audio-all-current').textContent = values.length && values.every(v => Number.isFinite(v) && v === values[0]) ? 'All outputs · ' + values[0] + '%' : 'All outputs · Mixed / unavailable';
     controls();
   }
-  async function read() {
+  async function read(background = false) {
+    // A manual or recovery refresh during a read runs as soon as that read settles.
+    if (reading && !background) { refreshQueued = foregroundRead = true; controls(); return; }
     if (reading || busy() || !app.connected || document.hidden) { schedule(); return; }
-    reading = true; const epoch = generation; controls();
+    reading = true; foregroundRead = !background; const epoch = generation, revision = editRevision; controls();
     try {
       const result = await app.api('audio/devices');
-      if (epoch !== generation || !app.connected) return;
+      // A poll started before a user edit must not restore the old volume after it completes.
+      if (epoch !== generation || revision !== editRevision || !app.connected) return;
       suspended = false; reconcile(result);
       $('audio-note').textContent = result.devices.length ? (result.simulated ? 'Demo audio devices — real PC volume is unchanged.' : 'Control PC sound and each audio device. Windows changes refresh here automatically.') : 'No audio devices found. Connect a device and refresh.';
     } catch (error) {
-      if (epoch === generation) { $('audio-note').textContent = error.message; stop(false); }
-    } finally { if (epoch === generation) { reading = false; controls(); schedule(); } }
+      if (epoch === generation && revision === editRevision && !refreshQueued) { $('audio-note').textContent = error.message; stop(false); }
+    } finally {
+      if (epoch === generation) {
+        const again = refreshQueued; reading = foregroundRead = refreshQueued = false; controls();
+        if (again) read(); else schedule();
+      }
+    }
   }
   async function write(card, muted) {
     if (card.running || bulk || !snapshot || !app.connected || suspended || muted === undefined && card.pending === null) return;
     const epoch = generation, revision = card.revision, value = card.pending;
+    editRevision++;
     clearTimeout(card.timer); card.pending = null; card.running = true; card.notice = null;
     card.note.textContent = muted === undefined ? 'Applying ' + value + '%…' : muted ? 'Muting…' : 'Unmuting…'; controls();
     try {
@@ -109,10 +118,10 @@
     }
   }
   async function all(muted) {
-    if (busy() || reading || !snapshot || !app.connected || suspended) return;
+    if (busy() || foregroundRead || !snapshot || !app.connected || suspended) return;
     const ids = snapshot.devices.filter(d => d.direction === 'output' && d.state === 'active').map(d => d.id);
     if (!ids.length) return;
-    const epoch = generation; bulk = true; controls(); $('audio-all-note').textContent = 'Applying to playback devices…';
+    const epoch = generation; editRevision++; bulk = true; controls(); $('audio-all-note').textContent = 'Applying to playback devices…';
     try {
       const result = await app.api('audio/outputs/' + (muted === undefined ? 'volume' : 'mute'), {
         revision: snapshot.revision, deviceIds: ids, ...(muted === undefined ? { value: Number($('audio-all-value').value) } : { muted })
