@@ -63,6 +63,7 @@ For a manual simulated browser session, open a fresh PowerShell and set these va
 $env:MONITOR_DEMO = '1'
 $env:MONITOR_PC_POWER_FILE = Join-Path $env:TEMP 'MonitorRemote-demo-pc-power.json'
 $env:MONITOR_MUTE_MARKER = Join-Path $env:TEMP 'MonitorRemote-demo-mute-marker.txt'
+$env:MONITOR_BLANK_MARKER = Join-Path $env:TEMP 'MonitorRemote-demo-blank-marker.json'
 $env:MONITOR_PORT = '19175'
 dotnet run -- --allow-pc-power
 ```
@@ -74,6 +75,15 @@ node tests/power-browser.mjs 19175 <pairing-code> artifacts/power-browser-review
 ```
 
 This script requires installed Microsoft Edge, refuses to create tasks unless the server reports simulation, and captures portrait, dark/reduced-motion and landscape layouts. It creates/cancels a timer and waits for an immediate simulated restart. It does not establish physical iPhone/Safari support or actual Windows power behavior.
+
+## Wake from sleep (Wake-on-LAN)
+
+While the PC is in Sleep (S3 or S0ix), Monitor Remote's server is suspended and iPhone Safari cannot send raw UDP broadcast packets directly. Monitor Remote provides a zero-extra-hardware **Tier 1** Wake-on-LAN workflow:
+
+1. Open **Advanced > Wake PC from sleep (Wake-on-LAN)** in the Windows launcher (or the **Wake from sleep** card in the phone's **PC power** tab) to inspect your wired Ethernet MAC address, directed subnet broadcast IP, UDP port `9`, and read-only Windows readiness checks (`Power/WakeOnLan.cs`, `GET /api/pc-power/wol`).
+2. Enable **Wake on LAN / Power On By PCI-E** and disable **ErP / EuP Ready** in BIOS/UEFI. If Windows reports the adapter is not yet wake-armed, copy the generated PowerShell command from the launcher and run it once in an Administrator PowerShell window.
+3. On iPhone, install a free Shortcuts-capable Wake-on-LAN helper (such as **Actions** or **Wake Me Up**), create a Shortcut sending a Magic Packet to the MAC and broadcast IP on port `9`, and save that Shortcut name in the phone's **PC power** tab. Optionally add the Shortcut to your iPhone Home Screen so it works even when Safari is closed.
+4. When the PC goes offline after Sleep, the phone's cached non-secret Wake Profile shows **Wake PC (Shortcut)** and **Copy MAC**. Returning to Safari runs bounded 45-second reconnect polling and sends `POST /api/pc-power/awake` once connected to clear Windows' 2-minute unattended-sleep timer. Paired sessions stay authorized in memory by default (no 12h/2h expiry) until you log out, revoke the device, renew with revocation, or restart the server; toggle **Keep paired phones signed in (no timeout)** off under **Advanced** (or set `MONITOR_PERSISTENT_SESSIONS=0`) to restore finite lifetimes. Desktop viewing still requires unlocking the Windows Lock Screen at the PC.
 
 ## Recover from an error
 

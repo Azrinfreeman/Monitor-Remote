@@ -26,6 +26,7 @@ sealed class Preferences {
     }
     public int TlsPort { get; set; } = 8766;
     public bool AllowPlainHttp { get; set; } = true;
+    public bool PersistentSessions { get; set; } = true;
     public string? AllowedHosts { get; set; }
     static string FilePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MonitorRemote", "desktop.json");
     public static Preferences Load() {

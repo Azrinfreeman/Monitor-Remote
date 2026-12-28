@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 
 if (args.FirstOrDefault() == "--worker") { Hardware.Run(args.Skip(1).ToArray()); return; }
+if (args.FirstOrDefault() == "--blank-worker") { await DisplayBlankService.RunWorker(args.Skip(1).ToArray()); return; }
 if (args.FirstOrDefault() == "--pc-power-worker") { await WindowsPcPower.RunWorker(args.Skip(1).ToArray()); return; }
 if (args.FirstOrDefault() == "--capture-worker") { await DesktopCaptureWorker.Run(); return; }
 DesktopDisplayCatalog.InitializeDpi();
@@ -24,14 +25,18 @@ builder.WebHost.ConfigureKestrel(options => {
     if (!tls.Enabled || tls.AllowPlainHttp) options.Listen(IPAddress.Any, port);
     if (tls.Enabled) options.Listen(IPAddress.Any, tls.Port, listen => listen.UseHttps(https => https.ServerCertificateSelector = (_, _) => tls.Certificate()));
 });
-var pairing = new PairingState(audit: AuditLog.Write);
+var persistentSessions = Environment.GetEnvironmentVariable("MONITOR_PERSISTENT_SESSIONS") != "0";
+var pairing = new PairingState(audit: AuditLog.Write, persistentSessions: persistentSessions);
 using var remote = new RemoteSessionManager(pairing, args.Contains("--allow-viewing"), args.Contains("--allow-input"), args.Contains("--allow-audio"), args.Contains("--allow-sound"));
 using var audio = new AudioControlService();
 using var sound = new SoundStreamService(remote, pairing, audio);
+using var blank = new DisplayBlankService(remote);
 _ = sound.RecoverMute();
+_ = blank.RecoverBrightness();
 using var power = new PcPowerService(pairing, new PcPowerStore(), new WindowsPcPower(), async token => {
     remote.BeginPcPowerTransition();
     await sound.StopForPower(token);
+    await blank.StopForPower(token);
 }, remote.EndPcPowerTransition, allowed: args.Contains("--allow-pc-power"));
 builder.Services.AddSingleton<IHostedService>(power);
 var app = builder.Build();
@@ -43,7 +48,7 @@ if (pipeName == null) Console.WriteLine($"Pairing code: {pairing.Status().Code} 
 foreach (var ip in Dns.GetHostAddresses(Dns.GetHostName()).Where(x => x.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)) { if (!tls.Enabled || tls.AllowPlainHttp) Console.WriteLine($"Phone URL: http://{ip}:{port}"); if (tls.Enabled) Console.WriteLine($"Phone URL: https://{ip}:{tls.Port}"); }
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(1), KeepAliveTimeout = TimeSpan.FromSeconds(3) });
 app.Use(async (ctx, next) => {
-    if (!PairingState.PeerAllowed(ctx.Connection.RemoteIpAddress, allowRemote)) { ctx.Response.StatusCode = 403; return; }
+    if (!PairingState.RequestAllowed(ctx.Connection.RemoteIpAddress, allowRemote, ctx.Request.IsHttps)) { ctx.Response.StatusCode = 403; return; }
     ctx.Response.Headers["Cache-Control"] = "no-store";
     ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
     var host = ctx.Request.Host.Host;
@@ -67,31 +72,88 @@ app.MapPost("/api/pair", (HttpContext ctx, Pair input) => {
     }
     var result = pairing.Pair(key, input.Code, out var token, label);
     if (result != 200) return Results.StatusCode(result);
-    return PairedResponse(ctx, token!, PairingState.LanLifetime);
+    return PairedResponse(ctx, token!, pairing.PersistentSessions, PairingState.LanLifetime);
 });
 app.MapPost("/api/pair/poll", (HttpContext ctx, Poll input) => {
     var result = pairing.Poll(input.Id ?? "", ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown", out var token);
-    return result == 200 ? PairedResponse(ctx, token!, PairingState.RemoteLifetime) : result == 202 ? Results.Json(new { pending = true }, statusCode: 202) : Results.StatusCode(result);
+    return result == 200 ? PairedResponse(ctx, token!, pairing.PersistentSessions, PairingState.RemoteLifetime) : result == 202 ? Results.Json(new { pending = true }, statusCode: 202) : Results.StatusCode(result);
 });
-IResult PairedResponse(HttpContext ctx, string token, TimeSpan lifetime) {
-    ctx.Response.Cookies.Append("session", token, new CookieOptions { HttpOnly = true, Secure = ctx.Request.IsHttps, SameSite = SameSiteMode.Strict, MaxAge = lifetime, IsEssential = true });
-    return Results.Ok(new { paired = true });
+IResult PairedResponse(HttpContext ctx, string token, bool persistent, TimeSpan finiteLifetime) {
+    var options = new CookieOptions {
+        HttpOnly = true,
+        Secure = ctx.Request.IsHttps,
+        SameSite = SameSiteMode.Strict,
+        Path = "/",
+        IsEssential = true
+    };
+    if (!persistent) {
+        options.MaxAge = finiteLifetime;
+    }
+    ctx.Response.Cookies.Append("session", token, options);
+    return Results.Ok(new { paired = true, sessionPolicy = persistent ? "persistent" : "finite" });
 }
-app.MapPost("/api/logout", (HttpContext ctx) => { if (ctx.Request.Cookies.TryGetValue("session", out var token)) pairing.Logout(token); ctx.Response.Cookies.Delete("session"); return Results.Ok(); });
-app.MapGet("/api/status", () => Results.Ok(new { online = true, simulated = Environment.GetEnvironmentVariable("MONITOR_DEMO") == "1", capabilities = remote.Capabilities(), pcPower = power.Snapshot().Available }));
+app.MapPost("/api/logout", (HttpContext ctx) => {
+    if (ctx.Request.Cookies.TryGetValue("session", out var token)) {
+        pairing.Logout(token);
+    }
+    ctx.Response.Cookies.Delete("session", new CookieOptions {
+        HttpOnly = true,
+        Secure = ctx.Request.IsHttps,
+        SameSite = SameSiteMode.Strict,
+        Path = "/"
+    });
+    return Results.Ok();
+});
+app.MapGet("/api/status", () => Results.Ok(new { online = true, simulated = Environment.GetEnvironmentVariable("MONITOR_DEMO") == "1", capabilities = remote.Capabilities(), pcPower = power.Snapshot().Available, displayBlanked = blank.IsBlanked, sessionPolicy = pairing.PersistentSessions ? "persistent" : "finite" }));
 PcPowerEndpoints.Map(app, power);
+app.MapGet("/api/pc-power/wol", async () => Results.Ok(await Task.Run(WakeOnLan.Inspect)));
+app.MapPost("/api/pc-power/awake", () => Command("power", "awake"));
 RemoteEndpoints.Map(app, remote);
 AudioEndpoints.Map(app, audio, remote);
 SoundStreamService.Map(app, sound);
 app.MapGet("/api/monitors", () => Command("list"));
 app.MapPost("/api/monitors/{id}/brightness", (string id, Brightness input) => int.TryParse(id, out var index) && index >= 0 && input.Value is >= 0 and <= 100 ? Command("brightness", id, input.Value.ToString()) : Task.FromResult<IResult>(Results.BadRequest(new { error = "Brightness must be 0–100 and monitor ID must be valid." })));
-app.MapPost("/api/displays/power", async (Power input) => {
-    if (input.State is not ("off" or "wake")) return Results.BadRequest(new { error = "Use off or wake." });
+app.MapPost("/api/displays/power", async (HttpContext ctx, Power input) => {
+    if (input.State is not ("off" or "wake" or "redetect" or "blank" or "unblank")) {
+        return Results.BadRequest(new { error = "Use off, wake, redetect, blank, or unblank." });
+    }
     try {
-        if (input.State == "off") remote.BeginPowerOff();
-        try { return await Command("power", input.State); }
-        finally { if (input.State == "off") remote.EndPowerOff(); }
-    } catch (FeatureException error) { return FeatureApi.Error(error); }
+        if (input.State is "blank" or "unblank") {
+            if (!await gate.WaitAsync(TimeSpan.FromSeconds(2), ctx.RequestAborted)) {
+                return Results.Json(new { error = "Controller busy. Try again." }, statusCode: 503);
+            }
+            try {
+                if (input.State == "blank") {
+                    return Results.Ok(await blank.StartBlank(input.DimBrightness ?? true, ctx.RequestAborted));
+                }
+                return Results.Ok(await blank.StopBlank(ctx.RequestAborted));
+            } finally {
+                gate.Release();
+            }
+        }
+        if (blank.IsBlanked) {
+            if (!await gate.WaitAsync(TimeSpan.FromSeconds(2), ctx.RequestAborted)) {
+                return Results.Json(new { error = "Controller busy. Try again." }, statusCode: 503);
+            }
+            try {
+                await blank.StopBlank(ctx.RequestAborted);
+            } finally {
+                gate.Release();
+            }
+        }
+        if (input.State == "off") {
+            remote.BeginPowerOff();
+        }
+        try {
+            return await Command("power", input.State);
+        } finally {
+            if (input.State == "off") {
+                remote.EndPowerOff();
+            }
+        }
+    } catch (FeatureException error) {
+        return FeatureApi.Error(error);
+    }
 });
 async Task<IResult> Command(params string[] command) {
     if (!await gate.WaitAsync(TimeSpan.FromSeconds(2))) return Results.Json(new { error = "Controller busy. Try again." }, statusCode: 503);
@@ -109,10 +171,10 @@ async Task<IResult> Command(params string[] command) {
     } finally { gate.Release(); }
 }
 await app.StartAsync();
-var management = pipeName != null && !string.IsNullOrEmpty(pipeSecret) ? LocalManagement.Run(app, pairing, remote, pipeName, pipeSecret, power) : Task.CompletedTask;
+var management = pipeName != null && !string.IsNullOrEmpty(pipeSecret) ? LocalManagement.Run(app, pairing, remote, pipeName, pipeSecret, power, blank) : Task.CompletedTask;
 await app.WaitForShutdownAsync();
 await management;
 record Pair(string Code);
 record Poll(string? Id);
 record Brightness(int Value);
-record Power(string State);
+record Power(string State, bool? DimBrightness = null);

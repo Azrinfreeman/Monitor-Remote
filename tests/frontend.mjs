@@ -13,15 +13,21 @@ class Element {
 }
 const tick = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const monitor = {id:'0', name:'Desk monitor', supported:true, brightness:50};
-function setup() {
-  const ids = ['status','pair','controls','refresh','logout','off','wake','connect','retry-connection','code','monitors','empty','power-status'];
+function setup(localEntries = {}) {
+  const ids = ['status','pair','controls','refresh','logout','off','wake','redetect','blank','connect','retry-connection','stop-reconnect','session-policy','code','monitors','empty','power-status','sleep-recovery','sleep-recovery-note','sleep-wake-shortcut','sleep-copy-mac','sleep-wait-cancel'];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
+  const local = new Map(Object.entries(localEntries));
   const document = {hidden:false, listeners:{}, getElementById:id => elements[id], createElement:tag => new Element(tag), addEventListener(name, fn) { this.listeners[name] = fn; }};
-  const window = {listeners:{}, addEventListener(name, fn) { this.listeners[name] = fn; }};
+  const window = {
+    listeners:{}, addEventListener(name, fn) { this.listeners[name] = fn; },
+    localStorage:{getItem:k=>local.get(k)??null, setItem:(k,v)=>local.set(k,v), removeItem:k=>local.delete(k)},
+    location:{href:'http://127.0.0.1:8765/'}
+  };
   let timerId = 0;
   const timers = new Map(), calls = [];
-  const context = vm.createContext({document, window, AbortController, TypeError, console, confirm:()=>true,
-    setTimeout(fn, ms) { const id = ++timerId; timers.set(id, {fn, ms}); return id; }, clearTimeout:id => timers.delete(id),
+  const context = vm.createContext({document, window, AbortController, TypeError, console, encodeURIComponent, Date, confirm:()=>true,
+    setTimeout(fn, ms) { const id = ++timerId; timers.set(id, {fn, ms, interval:false}); return id; }, clearTimeout:id => timers.delete(id),
+    setInterval(fn, ms) { const id = ++timerId; timers.set(id, {fn, ms, interval:true}); return id; }, clearInterval:id => timers.delete(id),
     fetch(path, options) {
       return new Promise((resolve, reject) => {
         const call = {path, options, done:false, reply(body, status = 200) { this.done = true; resolve({status, ok:status >= 200 && status < 300, json:async()=>body}); }, fail(error) { this.done = true; reject(error); }};
@@ -34,8 +40,8 @@ function setup() {
   return {context, elements, document, window, timers, calls,
     evaluate:code => vm.runInContext(code, context),
     get card() { return vm.runInContext("cards.get('0')", context); },
-    async connect(list = [monitor]) { calls.at(-1).reply({simulated:false}); await tick(); calls.at(-1).reply(list); await tick(); },
-    fireTimers(ms) { for (const [id, timer] of [...timers]) if (timer.ms === ms) { timers.delete(id); timer.fn(); } }
+    async connect(list = [monitor], statusBody = {simulated:false}) { calls.at(-1).reply(statusBody); await tick(); calls.at(-1).reply(list); await tick(); },
+    fireTimers(ms) { for (const [id, timer] of [...timers]) if (timer.ms === ms) { if (!timer.interval) timers.delete(id); timer.fn(); } }
   };
 }
 
@@ -127,4 +133,57 @@ function setup() {
   await app.connect([{...monitor, supported:false, brightness:null}]);
   assert.equal(app.card.slider.disabled, true); assert.match(app.card.note.textContent, /unavailable/);
 }
-console.log('PASS: latest slider intent, readback, failure/retry, timeout, expiry, power serialization, foreground recovery, logout and pairing');
+// Wake-on-LAN Shortcut name sanitization rejects URL schemes and encodes safe names.
+{
+  const app = setup(); await app.connect();
+  assert.equal(app.window.monitorApp.buildShortcutUrl('javascript:alert(1)'), null);
+  assert.equal(app.window.monitorApp.buildShortcutUrl('data:text/plain,x'), null);
+  assert.equal(app.window.monitorApp.buildShortcutUrl('   '), null);
+  assert.equal(app.window.monitorApp.sanitizeShortcutName('Wake PC\n'), 'Wake PC');
+  assert.equal(app.window.monitorApp.buildShortcutUrl('Wake My PC'), 'shortcuts://run-shortcut?name=Wake%20My%20PC');
+}
+// Sleep recovery banner stays visible during wake reconnect polling, sends pc-power/awake once connected, and clears stale blanked text.
+{
+  const app = setup({
+    'monitor-wol-profile': JSON.stringify({ pcName: 'Desk PC', mac: '02:00:00:00:00:01', broadcast: '192.0.2.255', port: 9 }),
+    'monitor-wol-shortcut': 'Wake Desk PC'
+  });
+  await app.connect([monitor], { simulated: false, displayBlanked: true });
+  assert.match(app.elements['power-status'].textContent, /blanked/i);
+  app.elements.refresh.onclick();
+  await app.connect([monitor], { simulated: false, displayBlanked: false });
+  assert.match(app.elements['power-status'].textContent, /no longer blanked/i);
+  app.window.listeners.offline();
+  assert.equal(app.elements['sleep-recovery'].hidden, false);
+  assert.equal(app.elements['sleep-wake-shortcut'].hidden, false);
+  app.elements['sleep-wake-shortcut'].onclick();
+  assert.equal(app.window.location.href, 'shortcuts://run-shortcut?name=Wake%20Desk%20PC');
+  app.fireTimers(2000);
+  assert.equal(app.elements['sleep-recovery'].hidden, false, 'waiting banner must stay visible while reconnecting');
+  assert.equal(app.elements['sleep-wait-cancel'].hidden, false);
+  await app.connect();
+  assert.equal(app.elements['sleep-recovery'].hidden, true);
+  assert.equal(app.calls.at(-1).path, '/api/pc-power/awake', 'reconnect after wake wait sends keep-awake pulse');
+  app.calls.at(-1).reply({ requested: true, confirmed: false }); await tick();
+}
+// Persistent session reconnect supervisor retries with backoff, resets after reconnect, respects Stop reconnecting, and cancels on logout.
+{
+  const app = setup();
+  await app.connect([monitor], { simulated: false, sessionPolicy: 'persistent' });
+  assert.match(app.elements['session-policy'].textContent, /Persistent/);
+  app.window.listeners.offline();
+  assert.equal(app.elements['stop-reconnect'].hidden, false, 'auto-reconnect offers Stop reconnecting');
+  assert.equal(app.window.monitorApp.reconnectAttempt, 1);
+  app.elements['stop-reconnect'].onclick();
+  assert.equal(app.elements['stop-reconnect'].hidden, true);
+  app.elements['retry-connection'].onclick();
+  await app.connect([monitor], { simulated: false, sessionPolicy: 'finite' });
+  assert.equal(app.window.monitorApp.reconnectAttempt, 0, 'successful reconnect resets backoff');
+  assert.match(app.elements['session-policy'].textContent, /Finite/);
+  app.window.listeners.offline();
+  assert.equal(app.elements['stop-reconnect'].hidden, false);
+  app.elements.logout.onclick(); await tick();
+  assert.equal(app.elements['stop-reconnect'].hidden, true, 'logout cancels reconnect supervisor');
+  assert.equal(app.window.monitorApp.reconnectAttempt, 0);
+}
+console.log('PASS: latest slider intent, readback, failure/retry, timeout, expiry, power serialization, foreground recovery, logout, pairing, blank status, WoL wake wait and reconnect supervisor');

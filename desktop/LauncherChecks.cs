@@ -14,9 +14,11 @@ static class LauncherChecks {
         var previous = Environment.GetEnvironmentVariable("MONITOR_DEMO");
         var previousPower = Environment.GetEnvironmentVariable("MONITOR_PC_POWER_FILE");
         var previousMuteMarker = Environment.GetEnvironmentVariable("MONITOR_MUTE_MARKER");
+        var previousBlankMarker = Environment.GetEnvironmentVariable("MONITOR_BLANK_MARKER");
         var powerRoot = Path.Combine(Path.GetTempPath(), "MonitorRemote-LauncherChecks-" + Guid.NewGuid().ToString("N"));
         Environment.SetEnvironmentVariable("MONITOR_PC_POWER_FILE", Path.Combine(powerRoot, "pc-power.json"));
         Environment.SetEnvironmentVariable("MONITOR_MUTE_MARKER", Path.Combine(powerRoot, "mute-marker.txt"));
+        Environment.SetEnvironmentVariable("MONITOR_BLANK_MARKER", Path.Combine(powerRoot, "blank-marker.json"));
         Environment.SetEnvironmentVariable("MONITOR_DEMO", "1");
         using var server = new ServerController();
         using var probe = new TcpListener(IPAddress.Loopback, 0);
@@ -54,9 +56,41 @@ static class LauncherChecks {
             }
             Check((await server.Send("status")).Code == status.Code, "unauthorized command did not rotate code");
             Check((await Pair(status.Code!)).IsSuccessStatusCode, "pairing through packaged server");
+            Check(status.PersistentSessions, "persistent sessions enabled by default on launch");
+            var pairedStatus = await server.Send("status");
+            var cookieToken = handler.CookieContainer.GetCookies(http.BaseAddress!)["session"]?.Value ?? "";
+            var serializedReply = JsonSerializer.Serialize(pairedStatus);
+            Check(pairedStatus.Sessions?.Length == 1 && pairedStatus.Sessions[0].Persistent && pairedStatus.Sessions[0].Expires == null, "paired device reports persistent non-expiring session");
+            Check(cookieToken.Length > 0 && !serializedReply.Contains(cookieToken), "management reply never exposes raw session token");
+            using (var secondHandler = new HttpClientHandler { CookieContainer = new CookieContainer() })
+            using (var secondHttp = new HttpClient(secondHandler) { BaseAddress = http.BaseAddress, Timeout = TimeSpan.FromSeconds(3) }) {
+                using var pairTwo = new HttpRequestMessage(HttpMethod.Post, "/api/pair") {
+                    Content = new StringContent(JsonSerializer.Serialize(new { code = status.Code }), Encoding.UTF8, "application/json")
+                };
+                pairTwo.Headers.Add("Origin", http.BaseAddress!.ToString().TrimEnd('/'));
+                pairTwo.Headers.Add("X-Monitor-Request", "1");
+                Check((await secondHttp.SendAsync(pairTwo)).IsSuccessStatusCode, "second phone pairs");
+                var twoSessions = (await server.Send("status")).Sessions!;
+                Check(twoSessions.Length == 2, "launcher lists both paired devices");
+                var firstId = twoSessions.First().Id;
+                var afterRevokeOne = await server.Send("session:revoke:" + firstId);
+                Check(afterRevokeOne.Sessions?.Length == 1, "per-device revoke removes only targeted device");
+                var statusOne = (await http.GetAsync("/api/status")).IsSuccessStatusCode;
+                var statusTwo = (await secondHttp.GetAsync("/api/status")).IsSuccessStatusCode;
+                Check(statusOne != statusTwo, "revoked phone fails while other phone stays authorized");
+            }
+            Check(!(await server.Send("sessions:persistent:off")).PersistentSessions, "local switch forces finite session policy");
+            Check((await server.Send("sessions:persistent:on")).PersistentSessions, "local switch restores persistent session policy");
+            await Pair(status.Code!);
             Check((await server.Send("view:on")).AllowViewing && (await server.Send("input:on")).AllowInput && (await server.Send("audio:on")).AllowAudio, "local switches enable independent feature permissions");
             var audioResponse = await http.GetAsync("/api/audio/devices");
             Check(audioResponse.IsSuccessStatusCode && (await audioResponse.Content.ReadAsStringAsync()).Contains("demo-microphone"), "packaged synthetic audio endpoints available");
+            var soundStatusOffText = await (await http.GetAsync("/api/audio/stream/status")).Content.ReadAsStringAsync();
+            Check(soundStatusOffText.Contains("sound_permission_off") && !soundStatusOffText.Contains(cookieToken), "packaged audio readiness reports sound_permission_off without exposing token");
+            Check((await server.Send("sound:on")).AllowSound, "local switch enables PC sound streaming");
+            var soundStatusReadyText = await (await http.GetAsync("/api/audio/stream/status")).Content.ReadAsStringAsync();
+            Check(soundStatusReadyText.Contains("\"ready\":true") && !soundStatusReadyText.Contains(cookieToken), "packaged audio readiness reports ready when sound streaming is enabled");
+            Check(!(await server.Send("sound:off")).AllowSound, "local switch disables PC sound streaming");
             var renewed = await server.Send("renew");
             Check(renewed.AllowViewing && renewed.AllowInput && renewed.AllowAudio, "renewal preserves local permissions");
             Check(renewed.Code != status.Code && renewed.Expires > status.Expires, "renewal rotates code and resets expiry");
@@ -110,6 +144,7 @@ static class LauncherChecks {
             Environment.SetEnvironmentVariable("MONITOR_DEMO", previous);
             Environment.SetEnvironmentVariable("MONITOR_PC_POWER_FILE", previousPower);
             Environment.SetEnvironmentVariable("MONITOR_MUTE_MARKER", previousMuteMarker);
+            Environment.SetEnvironmentVariable("MONITOR_BLANK_MARKER", previousBlankMarker);
             if (Path.GetDirectoryName(powerRoot) == Path.TrimEndingDirectorySeparator(Path.GetTempPath()) && Path.GetFileName(powerRoot).StartsWith("MonitorRemote-LauncherChecks-") && Directory.Exists(powerRoot)) Directory.Delete(powerRoot, true);
             var report = Environment.GetEnvironmentVariable("MONITOR_CHECK_REPORT") ?? Path.Combine(AppContext.BaseDirectory, "launcher-check-results.txt");
             File.WriteAllLines(report, results);

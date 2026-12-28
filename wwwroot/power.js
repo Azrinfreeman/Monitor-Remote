@@ -6,10 +6,88 @@
   let snapshot = null, selected = false, busy = false, loading = false, foregroundLoad = false, epoch = 0, serverOffset = 0, uncertain = false, fresh = false, operationError = null, mutation = 0, refreshQueued = false;
   const terminal = { cancelled: 'Cancelled.', missed: 'The scheduled time was missed. Create a new task.', requested: 'Request accepted by Windows. The resulting PC state is unconfirmed.', unconfirmed: 'The power outcome is unconfirmed. It will not be retried.', failed: 'The power request failed.' };
   const storageKey = 'monitor-pc-power-request';
+  const wolCacheKey = 'monitor-wol-profile';
+  const wolShortcutKey = 'monitor-wol-shortcut';
+  let wolProfile = null, wolLoading = false;
   const storedRequest = () => { try { return sessionStorage.getItem(storageKey); } catch { return null; } };
   const saveRequest = value => { try { if (value) sessionStorage.setItem(storageKey, value); else sessionStorage.removeItem(storageKey); } catch { /* Reconciliation still works for this tab's current task. */ } };
+  const readLocal = key => { try { return window.localStorage?.getItem(key) || null; } catch { return null; } };
+  const saveLocal = (key, value) => { try { if (value) window.localStorage?.setItem(key, value); else window.localStorage?.removeItem(key); } catch { /* Private browsing may disable storage. */ } };
+  function cleanShortcutName(name) {
+    if (typeof window.monitorApp.sanitizeShortcutName === 'function') return window.monitorApp.sanitizeShortcutName(name);
+    if (typeof name !== 'string') return null;
+    const cleaned = name.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    if (!cleaned || cleaned.length > 80) return null;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) return null;
+    return cleaned;
+  }
+  function shortcutUrl(name) {
+    if (typeof window.monitorApp.buildShortcutUrl === 'function') return window.monitorApp.buildShortcutUrl(name);
+    const safe = cleanShortcutName(name);
+    return safe ? 'shortcuts://run-shortcut?name=' + encodeURIComponent(safe) : null;
+  }
   const active = () => snapshot?.current;
   function statusText(id, text) { if ($(id).textContent !== text) $(id).textContent = text; }
+  function renderWol() {
+    if (!$('wol-summary')) return;
+    if (wolProfile?.primary) {
+      const primary = wolProfile.primary;
+      const modeLabel = wolProfile.simulated ? ' · Demo profile' : '';
+      statusText('wol-summary', wolProfile.pcName + ' · ' + primary.name + ' (' + primary.type + ') · MAC ' + primary.mac + ' · Broadcast ' + primary.broadcast + ' · UDP ' + primary.port + modeLabel);
+      if (Array.isArray(wolProfile.checks)) {
+        const lines = [];
+        for (const item of wolProfile.checks) {
+          const prefix = item.status === 'ready' ? 'Ready: ' : item.status === 'warning' ? 'Note: ' : item.status === 'action' ? 'Action: ' : 'Unknown: ';
+          lines.push(prefix + item.label + ' — ' + item.detail);
+        }
+        statusText('wol-checks', lines.join('\n'));
+      }
+      if ($('wol-copy-mac')) $('wol-copy-mac').disabled = false;
+      if ($('wol-copy-broadcast')) $('wol-copy-broadcast').disabled = false;
+    } else {
+      const cachedRaw = readLocal(wolCacheKey);
+      let cached = null;
+      if (cachedRaw) { try { cached = JSON.parse(cachedRaw); } catch { cached = null; } }
+      if (cached?.mac) {
+        statusText('wol-summary', (cached.pcName || 'PC') + ' (cached) · MAC ' + cached.mac + ' · Broadcast ' + (cached.broadcast || 'subnet') + ' · UDP ' + (cached.port || 9));
+        if ($('wol-copy-mac')) $('wol-copy-mac').disabled = false;
+        if ($('wol-copy-broadcast')) $('wol-copy-broadcast').disabled = !cached.broadcast;
+      } else {
+        if ($('wol-copy-mac')) $('wol-copy-mac').disabled = true;
+        if ($('wol-copy-broadcast')) $('wol-copy-broadcast').disabled = true;
+      }
+    }
+    const savedName = cleanShortcutName(readLocal(wolShortcutKey));
+    if ($('wol-shortcut-launch')) $('wol-shortcut-launch').hidden = !savedName;
+    if ($('wol-shortcut-name') && !$('wol-shortcut-name').value && savedName) $('wol-shortcut-name').value = savedName;
+  }
+  async function loadWol() {
+    if (!window.monitorApp.connected || wolLoading || !$('wol-summary')) return;
+    wolLoading = true;
+    if ($('wol-refresh')) $('wol-refresh').disabled = true;
+    try {
+      const result = await window.monitorApp.api('pc-power/wol');
+      wolProfile = result;
+      if (result?.primary) {
+        // Cache only non-secret Wake-on-LAN metadata; never store session tokens or pairing codes.
+        saveLocal(wolCacheKey, JSON.stringify({
+          pcName: result.pcName,
+          adapterName: result.primary.name,
+          adapterType: result.primary.type,
+          mac: result.primary.mac,
+          broadcast: result.primary.broadcast,
+          port: result.primary.port,
+          updatedAt: result.generatedAtUtc
+        }));
+      }
+      renderWol();
+    } catch (error) {
+      statusText('wol-checks', error.message);
+    } finally {
+      wolLoading = false;
+      if ($('wol-refresh')) $('wol-refresh').disabled = !window.monitorApp.connected;
+    }
+  }
   function controls() {
     const enabled = window.monitorApp.connected && fresh && !busy && !uncertain && !!snapshot?.available && snapshot.allowPower && !active();
     $('pc-power-submit').disabled = !enabled || ($('pc-power-action').value === 'sleep' && !snapshot?.sleepSupported);
@@ -17,6 +95,7 @@
     $('pc-power-cancel').disabled = !window.monitorApp.connected || busy || !active() || !['pending', 'paused'].includes(active().state);
     $('pc-power-refresh').disabled = !window.monitorApp.connected || foregroundLoad || busy;
     $('pc-power-dismiss').hidden = !uncertain;
+    if ($('wol-refresh')) $('wol-refresh').disabled = !window.monitorApp.connected || wolLoading;
   }
   function timing() {
     const mode = $('pc-power-mode').value;
@@ -67,6 +146,7 @@
         else { uncertain = true; $('pc-power-result').textContent = 'No matching task is visible yet. Refresh and check the PC; this request will not be resent.'; }
       }
       render();
+      if (selected && !wolProfile && !wolLoading) loadWol();
     } catch (error) { if (!stale()) $('pc-power-note').textContent = error.message; }
     finally {
       const again = refreshQueued || stale();
@@ -122,6 +202,50 @@
     if (!confirm('Have you checked the PC and refreshed its power status? The previous request may have reached Windows. Dismissing this notice does not cancel it.')) return;
     saveRequest(null); uncertain = false; operationError = null; $('pc-power-result').textContent = 'Notice dismissed. No request was resent.'; controls();
   };
+  if ($('wol-refresh')) $('wol-refresh').onclick = () => loadWol();
+  if ($('wol-copy-mac')) {
+    $('wol-copy-mac').onclick = async () => {
+      const value = wolProfile?.primary?.mac || (() => { try { return JSON.parse(readLocal(wolCacheKey) || 'null')?.mac; } catch { return null; } })();
+      if (!value) return;
+      try { await navigator.clipboard?.writeText(value); statusText('wol-note', 'Copied MAC ' + value + '.'); }
+      catch { statusText('wol-note', 'MAC: ' + value + ' (copy manually).'); }
+    };
+  }
+  if ($('wol-copy-broadcast')) {
+    $('wol-copy-broadcast').onclick = async () => {
+      const value = wolProfile?.primary?.broadcast || (() => { try { return JSON.parse(readLocal(wolCacheKey) || 'null')?.broadcast; } catch { return null; } })();
+      if (!value) return;
+      try { await navigator.clipboard?.writeText(value); statusText('wol-note', 'Copied broadcast ' + value + ' (UDP port 9).'); }
+      catch { statusText('wol-note', 'Broadcast: ' + value + ' (UDP port 9).'); }
+    };
+  }
+  if ($('wol-shortcut-save')) {
+    $('wol-shortcut-save').onclick = () => {
+      const raw = $('wol-shortcut-name')?.value || '';
+      if (!raw.trim()) {
+        saveLocal(wolShortcutKey, null);
+        statusText('wol-note', 'Shortcut name cleared.');
+        renderWol();
+        return;
+      }
+      const safe = cleanShortcutName(raw);
+      if (!safe) {
+        statusText('wol-note', 'Enter a plain Shortcut name (no URL scheme, up to 80 characters).');
+        return;
+      }
+      saveLocal(wolShortcutKey, safe);
+      if ($('wol-shortcut-name')) $('wol-shortcut-name').value = safe;
+      statusText('wol-note', 'Saved Shortcut "' + safe + '". It will appear when your PC is asleep or unreachable.');
+      renderWol();
+    };
+  }
+  if ($('wol-shortcut-launch')) {
+    $('wol-shortcut-launch').onclick = () => {
+      const target = shortcutUrl(readLocal(wolShortcutKey));
+      if (!target) return;
+      if (window.location) window.location.href = target;
+    };
+  }
   $('pc-power-mode').onchange = $('pc-power-action').onchange = timing;
   window.powerUI = {
     tab(value) { selected = value; if (value) load(); },
@@ -132,5 +256,6 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
   setInterval(() => { if (selected && !document.hidden) load(true); }, 2000);
   setInterval(() => { if (selected && !document.hidden) countdown(); }, 1000);
+  renderWol();
   timing();
 })();

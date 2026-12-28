@@ -53,11 +53,20 @@ powershell -ExecutionPolicy Bypass -File .\package.ps1</code></pre>
 <pre><code>$env:MONITOR_DEMO = '1'
 $env:MONITOR_PC_POWER_FILE = Join-Path $env:TEMP 'MonitorRemote-demo-pc-power.json'
 $env:MONITOR_MUTE_MARKER = Join-Path $env:TEMP 'MonitorRemote-demo-mute-marker.txt'
+$env:MONITOR_BLANK_MARKER = Join-Path $env:TEMP 'MonitorRemote-demo-blank-marker.json'
 $env:MONITOR_PORT = '19175'
 dotnet run -- --allow-pc-power</code></pre>
 <p>Use a fresh demo-store filename for each independent run; an existing future task intentionally restores paused. With that server running, open another terminal and pass its printed pairing code to the browser check. Replace the placeholder with the actual code; choose a new capture directory.</p>
 <pre><code>node tests/power-browser.mjs 19175 &lt;pairing-code&gt; artifacts/power-browser-review</code></pre>
 <p>This script requires installed Microsoft Edge, refuses to create tasks unless the server reports simulation, and captures portrait, dark/reduced-motion and landscape layouts. It creates/cancels a timer and waits for an immediate simulated restart. It does not establish physical iPhone/Safari support or actual Windows power behavior.</p>
+<h2 id="wake-from-sleep-wake-on-lan">Wake from sleep (Wake-on-LAN)</h2>
+<p>While the PC is in Sleep (S3 or S0ix), Monitor Remote's server is suspended and iPhone Safari cannot send raw UDP broadcast packets directly. Monitor Remote provides a zero-extra-hardware <strong>Tier 1</strong> Wake-on-LAN workflow:</p>
+<ol>
+<li>Open <strong>Advanced &gt; Wake PC from sleep (Wake-on-LAN)</strong> in the Windows launcher (or the <strong>Wake from sleep</strong> card in the phone's <strong>PC power</strong> tab) to inspect your wired Ethernet MAC address, directed subnet broadcast IP, UDP port <code>9</code>, and read-only Windows readiness checks (<code>Power/WakeOnLan.cs</code>, <code>GET /api/pc-power/wol</code>).</li>
+<li>Enable <strong>Wake on LAN / Power On By PCI-E</strong> and disable <strong>ErP / EuP Ready</strong> in BIOS/UEFI. If Windows reports the adapter is not yet wake-armed, copy the generated PowerShell command from the launcher and run it once in an Administrator PowerShell window.</li>
+<li>On iPhone, install a free Shortcuts-capable Wake-on-LAN helper (such as <strong>Actions</strong> or <strong>Wake Me Up</strong>), create a Shortcut sending a Magic Packet to the MAC and broadcast IP on port <code>9</code>, and save that Shortcut name in the phone's <strong>PC power</strong> tab. Optionally add the Shortcut to your iPhone Home Screen so it works even when Safari is closed.</li>
+<li>When the PC goes offline after Sleep, the phone's cached non-secret Wake Profile shows <strong>Wake PC (Shortcut)</strong> and <strong>Copy MAC</strong>. Returning to Safari runs bounded 45-second reconnect polling and sends <code>POST /api/pc-power/awake</code> once connected to clear Windows' 2-minute unattended-sleep timer. Paired sessions stay authorized in memory by default (no 12h/2h expiry) until you log out, revoke the device, renew with revocation, or restart the server; toggle <strong>Keep paired phones signed in (no timeout)</strong> off under <strong>Advanced</strong> (or set <code>MONITOR_PERSISTENT_SESSIONS=0</code>) to restore finite lifetimes. Desktop viewing still requires unlocking the Windows Lock Screen at the PC.</li>
+</ol>
 <h2 id="recover-from-an-error">Recover from an error</h2>
 <p>If acknowledgement is lost, refresh status. The phone retains the request ID for reconciliation and never resends it automatically. If no matching task appears, check the PC before explicitly dismissing the uncertain result. A dispatched task cannot promise cancellation or automatic retry.</p>
 <p>Storage errors disable scheduling. Close competing servers and check file permissions. Preserve corrupt or unsupported-version JSON for diagnosis; restore a valid backup while all servers are stopped, or move the damaged file aside before starting with an empty store. Recovered future tasks still need local resumption.</p>

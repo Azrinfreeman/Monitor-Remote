@@ -20,8 +20,8 @@ static class PowerChecks {
         public PcPowerService Power;
         public int Released;
         public string PathName => Path.Combine(Root, "pc-power.json");
-        public Setup(Func<CancellationToken, Task>? prepare = null, bool allowed = true) {
-            Pairing = new(Clock); Pairing.Pair("power-test", Pairing.Status().Code!, out var owner); Owner = owner!;
+        public Setup(Func<CancellationToken, Task>? prepare = null, bool allowed = true, bool persistentSessions = false) {
+            Pairing = new(Clock, persistentSessions: persistentSessions); Pairing.Pair("power-test", Pairing.Status().Code!, out var owner); Owner = owner!;
             Power = new(Pairing, new(PathName), Executor, prepare, () => Released++, Clock, () => TimeZoneInfo.Utc, allowed);
         }
         public void Restart() { Power.Dispose(); Power = new(Pairing, new(PathName), Executor, clock: Clock, zone: () => TimeZoneInfo.Utc); }
@@ -246,6 +246,111 @@ static class PowerChecks {
         }
         Check(File.ReadAllText(personalSentinel) == "do not alter this stand-in personal store", "server fixture overrides inherited personal-store path without altering it");
         } finally { Environment.SetEnvironmentVariable("MONITOR_PC_POWER_FILE", previousPowerFile); }
+
+        // ---- Wake-on-LAN pure helpers and demo profile ----
+        Check(WakeOnLan.TryParseMac("AA:BB:CC:DD:EE:FF", out var parsedColon) && WakeOnLan.FormatMac(parsedColon) == "AA:BB:CC:DD:EE:FF", "WoL parses colon MAC");
+        Check(WakeOnLan.TryParseMac("aa-bb-cc-dd-ee-ff", out var parsedDash) && WakeOnLan.FormatMac(parsedDash) == "AA:BB:CC:DD:EE:FF", "WoL parses hyphen MAC");
+        Check(WakeOnLan.TryParseMac("020000000001", out var parsedHex) && WakeOnLan.FormatMac(parsedHex) == "02:00:00:00:00:01", "WoL parses bare hex MAC");
+        Check(!WakeOnLan.TryParseMac("00:00:00:00:00:00", out _), "WoL rejects all-zero MAC");
+        Check(!WakeOnLan.TryParseMac("FF:FF:FF:FF:FF:FF", out _), "WoL rejects broadcast MAC");
+        Check(!WakeOnLan.TryParseMac("ZZ:BB:CC:DD:EE:FF", out _), "WoL rejects invalid hex MAC");
+        Check(!WakeOnLan.TryParseMac("AA:BB:CC", out _), "WoL rejects short MAC");
+        var packet = WakeOnLan.BuildMagicPacket(parsedColon);
+        Check(packet.Length == 102 && packet.Take(6).All(b => b == 0xFF) && packet.Skip(6).Take(6).SequenceEqual(parsedColon) && packet.Skip(96).Take(6).SequenceEqual(parsedColon), "WoL builds exact 102-byte Magic Packet");
+        Check(WakeOnLan.ComputeSubnetBroadcast(IPAddress.Parse("192.168.1.42"), IPAddress.Parse("255.255.255.0")) == "192.168.1.255", "WoL /24 broadcast math");
+        Check(WakeOnLan.ComputeSubnetBroadcast(IPAddress.Parse("10.20.30.40"), IPAddress.Parse("255.255.0.0")) == "10.20.255.255", "WoL /16 broadcast math");
+        Check(WakeOnLan.ComputeSubnetBroadcast(IPAddress.Parse("192.168.2.15"), IPAddress.Parse("255.255.254.0")) == "192.168.3.255", "WoL /23 broadcast math");
+        var demoWol = WakeOnLan.Inspect();
+        Check(demoWol.Simulated && demoWol.Primary?.Mac == "02:00:00:00:00:01" && demoWol.Primary.Broadcast == "192.0.2.255" && demoWol.Primary.Port == 9, "WoL demo mode returns synthetic profile only");
+        var quoteAdapter = demoWol.Primary! with { Name = "It's LAN", Description = "Adapter 'One'" };
+        var setupCmd = WakeOnLan.BuildSetupCommand(quoteAdapter);
+        Check(setupCmd.Contains("'It''s LAN'") && setupCmd.Contains("'Adapter ''One'''"), "WoL setup command escapes PowerShell single quotes");
+
+        // ---- Display blanking mutual exclusion, unblank pipe, and marker recovery ----
+        using (var s = new Setup()) {
+            using var remote = new RemoteSessionManager(s.Pairing, true, true, false);
+            using var blank = new DisplayBlankService(remote);
+            var started = await blank.StartBlank(true);
+            Check(started.Blanked && started.Simulated && blank.IsBlanked, "demo blank starts cleanly");
+            var snap = DesktopDisplayCatalog.Snapshot();
+            var viewingBlocked = false;
+            try { remote.Start(s.Owner, new(snap.Displays[0].Id, snap.Revision)); }
+            catch (FeatureException ex) when (ex.Status == 409) { viewingBlocked = true; }
+            Check(viewingBlocked, "remote viewing blocked while displays are blanked");
+            var stopped = await blank.StopBlank();
+            Check(!stopped.Blanked && !blank.IsBlanked, "unblank releases blanking state");
+            var activeSession = remote.Start(s.Owner, new(snap.Displays[0].Id, snap.Revision));
+            var blankBlocked = false;
+            try { await blank.StartBlank(true); }
+            catch (FeatureException ex) when (ex.Status == 409) { blankBlocked = true; }
+            Check(blankBlocked, "blank blocked while remote viewing is active");
+            remote.End(activeSession);
+        }
+        var previousBlankMarker = Environment.GetEnvironmentVariable("MONITOR_BLANK_MARKER");
+        var blankRoot = Path.Combine(Path.GetTempPath(), "MonitorRemote-BlankChecks-" + Guid.NewGuid().ToString("N"));
+        var blankMarker = Path.Combine(blankRoot, "blank-brightness.json");
+        Environment.SetEnvironmentVariable("MONITOR_BLANK_MARKER", blankMarker);
+        try {
+            Directory.CreateDirectory(blankRoot);
+            File.WriteAllText(blankMarker, JsonSerializer.Serialize(new BlankMarkerDocument(1, [new SavedMonitorBrightness(0, "Demo", 42)])));
+            using (var s = new Setup()) {
+                using var remote = new RemoteSessionManager(s.Pairing, false, false, false);
+                using var blank = new DisplayBlankService(remote);
+                await blank.RecoverBrightness();
+                Check(!File.Exists(blankMarker) && blank.LastError == null, "blank marker recovery clears valid demo marker");
+            }
+            File.WriteAllText(blankMarker, "{not-json");
+            using (var s = new Setup()) {
+                using var remote = new RemoteSessionManager(s.Pairing, false, false, false);
+                using var blank = new DisplayBlankService(remote);
+                await blank.RecoverBrightness();
+                Check(File.Exists(blankMarker) && blank.LastError != null, "corrupt blank marker is preserved and reported");
+            }
+            File.Delete(blankMarker);
+            using (var s = new Setup()) {
+                using var remote = new RemoteSessionManager(s.Pairing, false, false, false);
+                using var blank = new DisplayBlankService(remote);
+                await blank.StartBlank(true);
+                await blank.StopForPower(CancellationToken.None);
+                Check(!blank.IsBlanked, "StopForPower unblanks active blank state");
+                File.WriteAllText(blankMarker, JsonSerializer.Serialize(new BlankMarkerDocument(1, [new SavedMonitorBrightness(0, "Demo", 50)])));
+                File.SetAttributes(blankMarker, FileAttributes.ReadOnly);
+                try {
+                    var blocked = false;
+                    try { await blank.StopForPower(CancellationToken.None); }
+                    catch (InvalidOperationException) { blocked = true; }
+                    Check(blocked && File.Exists(blankMarker), "read-only blank marker blocks PC power transition and preserves marker");
+                } finally {
+                    File.SetAttributes(blankMarker, FileAttributes.Normal);
+                    File.Delete(blankMarker);
+                }
+            }
+        } finally {
+            Environment.SetEnvironmentVariable("MONITOR_BLANK_MARKER", previousBlankMarker);
+            if (Directory.Exists(blankRoot)) {
+                Directory.Delete(blankRoot, true);
+            }
+        }
+        foreach (var crash in new[] { false, true }) {
+            var info = new ProcessStartInfo("dotnet") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            info.ArgumentList.Add(typeof(PowerChecks).Assembly.Location); info.ArgumentList.Add("--blank-probe-host");
+            using var host = Process.Start(info)!;
+            var line = await host.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            if (!int.TryParse(line, out var workerId)) throw new Exception("Demo blank worker probe did not start: " + line);
+            using var worker = Process.GetProcessById(workerId);
+            if (crash) host.Kill(); else { await host.StandardInput.WriteLineAsync("stop"); await host.StandardInput.FlushAsync(); }
+            await host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Check(worker.HasExited, "server-owned job reaps demo blank worker on " + (crash ? "crash" : "stop"));
+        }
+        await using (var fixture = await Fixture.Start(serverPath)) {
+            await fixture.Pair();
+            Check((await fixture.Http.GetAsync("/api/pc-power/wol")).IsSuccessStatusCode, "authenticated WoL endpoint succeeds");
+            var blankRes = await fixture.Post("/api/displays/power", new { state = "blank", dimBrightness = true });
+            Check(blankRes.IsSuccessStatusCode && (await fixture.Management("status")).DisplayBlanked, "HTTP blank updates local management DisplayBlanked");
+            Check(!(await fixture.Management("display:unblank")).DisplayBlanked, "local management display:unblank clears blank state");
+        }
+
         Console.WriteLine($"PASS: {checks} PC power checks. Fake execution only; no PC power changes.");
     }
 }

@@ -5,6 +5,7 @@ sealed class AudioControlService : IDisposable {
     readonly BlockingCollection<Action> queue = new(64);
     readonly Thread thread;
     IAudioDevices? devices;
+    NAudio.CoreAudioApi.MMDeviceEnumerator? playbackEnumerator;
     Exception? startupError;
     bool initialized;
     public AudioControlService() {
@@ -15,9 +16,19 @@ sealed class AudioControlService : IDisposable {
     void Loop() {
         try { foreach (var action in queue.GetConsumingEnumerable()) action(); }
         finally {
-            try { devices?.Dispose(); }
-            catch (COMException) { }
-            finally { if (initialized && OperatingSystem.IsWindows()) CoreAudioInterop.CoUninitialize(); }
+            try {
+                devices?.Dispose();
+            } catch (COMException) {
+                // The endpoint may already be disconnected during shutdown.
+            } finally {
+                try {
+                    playbackEnumerator?.Dispose();
+                } finally {
+                    if (initialized && OperatingSystem.IsWindows()) {
+                        CoreAudioInterop.CoUninitialize();
+                    }
+                }
+            }
         }
     }
     IAudioDevices Devices() {
@@ -26,9 +37,19 @@ sealed class AudioControlService : IDisposable {
         try {
             if (DesktopDisplayCatalog.Demo) return devices = new AudioDemoProvider();
             if (!OperatingSystem.IsWindows()) throw new InvalidOperationException("Audio control requires Windows.");
-            Marshal.ThrowExceptionForHR(CoreAudioInterop.CoInitializeEx(IntPtr.Zero, 0)); initialized = true;
-            return devices = new AudioDeviceCatalog();
-        } catch (Exception e) { startupError = e; throw; }
+            Marshal.ThrowExceptionForHR(CoreAudioInterop.CoInitializeEx(IntPtr.Zero, 0));
+            initialized = true;
+            // Both APIs activate the same COM class. Keep NAudio's typed wrapper alive
+            // so the catalog's late-bound activation cannot establish a generic wrapper first.
+            playbackEnumerator = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+            devices = new AudioDeviceCatalog();
+            return devices;
+        } catch (Exception error) {
+            startupError = error;
+            playbackEnumerator?.Dispose();
+            playbackEnumerator = null;
+            throw new InvalidOperationException("Windows audio control could not start. Restart the PC app.", error);
+        }
     }
     public Task<T> Run<T>(Func<IAudioDevices, T> action, CancellationToken cancellation) {
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);

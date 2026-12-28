@@ -3,9 +3,21 @@ using System.Security.Cryptography;
 using System.Text;
 
 static class LocalManagement {
-    public static async Task Run(WebApplication app, PairingState pairing, RemoteSessionManager remote, string name, string secret, PcPowerService? power = null) {
+    public static async Task Run(WebApplication app, PairingState pairing, RemoteSessionManager remote, string name, string secret, PcPowerService? power = null, DisplayBlankService? blank = null) {
         ManagementReply Renew(bool revoke) { pairing.Renew(revoke); return remote.Status(); }
-        ManagementReply Managed(string command) {
+        ManagementReply SetSessionPolicy(bool persistent) {
+            pairing.SetPersistentSessions(persistent);
+            return remote.Status();
+        }
+        async Task<ManagementReply> Managed(string command, CancellationToken token) {
+            if (blank != null && command == "display:unblank") {
+                try {
+                    await blank.StopBlank(token);
+                    return remote.Status();
+                } catch (FeatureException e) {
+                    return remote.Status() with { Error = e.Message };
+                }
+            }
             if (power != null && command.StartsWith("pc-power:")) {
                 try {
                     var parts = command.Split(':');
@@ -36,12 +48,15 @@ static class LocalManagement {
                         "status" => remote.Status(),
                         "renew" => Renew(false),
                         "revoke" => Renew(true),
+                        "sessions:persistent:on" => SetSessionPolicy(true),
+                        "sessions:persistent:off" => SetSessionPolicy(false),
                         "shutdown" => new ManagementReply(1, false),
                         var c when c.StartsWith("approve:") || c.StartsWith("deny:") => pairing.Decide(c[(c.IndexOf(':') + 1)..], c.StartsWith("approve:")) ? remote.Status() : remote.Status() with { Error = "Request expired or already decided." },
                         var c when c.StartsWith("session:revoke:") => pairing.RevokeSession(c["session:revoke:".Length..]) ? remote.Status() : remote.Status() with { Error = "Session not found." },
-                        _ => Managed(request.Command)
+                        _ => await Managed(request.Command, timeout.Token)
                     };
                 if (authorized && power != null) reply = power.Status(reply);
+                if (authorized && blank != null) reply = reply with { DisplayBlanked = blank.IsBlanked };
                 await ManagementProtocol.Write(pipe, reply, timeout.Token);
                 if (authorized && request.Command == "shutdown") app.Lifetime.StopApplication();
             } catch (Exception error) when (error is IOException or OperationCanceledException or System.Text.Json.JsonException) {

@@ -1,12 +1,12 @@
 # Monitor Remote
 
-**A Windows desktop companion that turns iPhone Safari into a local PC controller.**
+**Control your Windows PC and listen to its audio from Safari on your iPhone.**
 
-View a selected Windows display, control the mouse with touch, type from your phone, and adjust playback or microphone endpoint volume. External-monitor brightness, display off/wake and PC shutdown/restart/sleep controls are also available. A WinUI 3 launcher manages the server, QR pairing, permissions and tray controls; the phone uses plain HTML, CSS and JavaScript without a native app or cloud service.
+Pair your phone by scanning a QR code in the Windows launcher. View a display, use your phone as a touchpad or keyboard, stream PC sound, and adjust individual app volumes. You can also dim or wake monitors, schedule sleep or shutdown, and set up Wake-on-LAN for a compatible PC. The controller runs in your browser without a native phone app or cloud service.
 
 **Platform:** Windows · **Backend:** C# / .NET 10 / ASP.NET Core · **Desktop:** WinUI 3 · **Phone interface:** HTML, CSS, JavaScript and WebSockets
 
-This project targets a reachable, trusted home LAN. By default HTTP/WebSocket traffic is unencrypted; turn on HTTPS (see Encryption and remote access) before using it away from home. Windows unlocking from the phone and waking a sleeping PC are not included.
+This project targets a reachable, trusted home LAN. By default HTTP/WebSocket traffic is unencrypted; turn on HTTPS (see Encryption and remote access) before using it away from home. Windows unlocking from the phone is not included; waking a sleeping PC uses Wake-on-LAN via a phone Shortcut/WoL app (see Wake from sleep).
 
 ## What it does
 
@@ -14,10 +14,10 @@ This project targets a reachable, trusted home LAN. By default HTTP/WebSocket tr
 | --- | --- |
 | Screen viewing | Live JPEG frames from one selected display, viewing quality choices, zoom and fit |
 | Mouse and keyboard | Touchpad or direct-touch input, drag/scroll/click controls, on-screen keys and committed Unicode text |
-| Audio | Default playback volume/mute and individual output/input endpoint controls; bulk actions target playback devices |
-| Displays | DDC/CI brightness where supported and off/wake requests for all displays |
-| PC power | Shutdown, restart and sleep now, after a timer, or at a specific PC date/time; cancellation and local permission |
-| Local control | Six-digit QR-assisted pairing, separate viewing/input/audio permissions, session revocation and Stop remote session |
+| Audio | Live PC sound on one phone, optional speaker muting, per-app volume, playback and microphone controls, and bulk actions for playback devices |
+| Displays | DDC/CI brightness where supported, off/wake/re-detect, and Blank screen (keep monitor awake) mode with crash-safe dim/restore |
+| PC power | Shutdown, restart and sleep now, after a timer, or at a specific PC date/time; cancellation, local permission and Wake-on-LAN readiness profile |
+| Local control | Six-digit QR-assisted pairing, automatic reconnection, optional session time limits, separate permissions and per-phone revocation |
 
 <details>
 <summary>Phone interface preview — synthetic demo</summary>
@@ -110,7 +110,11 @@ Windows/hardware volume changes refresh while Audio is visible. Refresh after de
 
 The Audio tab also lists **Applications**: each program with a Windows audio session gets its own volume and mute per playback device. It uses the same **Allow audio volume control** permission. Some protected programs may refuse a change; the card then reports it.
 
-**Listen to PC sound** streams everything the PC plays (including notifications) to the phone as Opus audio over a WebSocket. It needs **Allow PC sound streaming** in the PC app, which is off at every launch, plays on one phone at a time, and ends when the permission is turned off, the phone is revoked or Stop remote session is chosen. The PC speakers keep playing unless you turn on **Mute PC speakers while listening**, which mutes the Windows default output while you listen and restores it when you stop (or when the server next starts, if it was killed mid-stream). With a virtual mixer such as Voicemeeter as the default device, muting that device may not silence your physical speakers. Nothing is recorded or stored. Playback uses Opus when the browser supports WebCodecs. On LAN HTTP connections and browsers without Opus decoding, it falls back to uncompressed stereo audio through Web Audio (about 1.54 Mbps). Expect roughly 100 to 200 ms of delay; it is not suited to lip-sync-critical video.
+**Listen to PC sound** streams everything the PC plays (including notifications) to the phone as Opus audio over a WebSocket. It needs **Allow PC sound streaming** in the PC app, which is off at every launch, plays on one phone at a time, and ends when the permission is turned off, the phone is revoked, or Stop remote session is chosen. Before opening the stream, the phone checks `/api/audio/stream/status` so permission-off, missing Windows playback endpoint, unsupported format, busy listener, or expired pairing states are reported with specific guidance instead of a generic error.
+
+Loopback capture converts standard Windows playback formats (32-bit float, extensible float/PCM, 16-bit/24-bit/32-bit PCM, mono, stereo, and multichannel downmix) to 48 kHz stereo and recovers from default playback device changes when authorized. A temporary transport drop retries with bounded exponential backoff (2–30 s with jitter, plus a **Stop reconnecting** button); explicit stop, logout, revoke, permission-off, or non-retryable readiness errors end retries immediately.
+
+The PC speakers keep playing unless you turn on **Mute PC speakers while listening**, which requires the separate **Allow audio volume control** permission, mutes the Windows default output only after capture starts, and restores it when you stop (or when the server next starts, if it was killed mid-stream). With a virtual mixer such as Voicemeeter as the default device, muting that device may not silence your physical speakers. Nothing is recorded or stored. Playback uses Opus when the browser supports WebCodecs, with a single automatic fallback to uncompressed stereo PCM16 (about 1.54 Mbps) if Opus is unavailable or fails to decode. Expect roughly 100 to 200 ms of delay; it is not suited to lip-sync-critical video, and Windows protected/DRM audio streams may not be captured.
 
 ## PC power and schedules
 
@@ -122,11 +126,25 @@ Keep the PC awake and server running. Closing the window to its tray keeps sched
 
 Power tasks live in `%LocalAppData%\MonitorRemote\pc-power.json`. They never automatically replay after an uncertain dispatch. [The PC power tutorial](docs/tutorial/pc-power.md) explains source files, customization, simulation checks and storage recovery. Its [HTML companion](docs/tutorial/pc-power.html) is generated from the Markdown.
 
+### Wake from sleep (Wake-on-LAN)
+
+While the PC is in Sleep (S3 or S0ix), Monitor Remote's server is suspended and cannot answer HTTP requests. Because iPhone Safari cannot send raw UDP Wake-on-LAN Magic Packets directly, Monitor Remote uses a zero-extra-hardware **Tier 1** workflow on home Wi-Fi:
+
+- Open **PC power** on your phone (or **Advanced > Wake PC from sleep** in the Windows app) to read the PC's wired Ethernet MAC address, subnet broadcast IP, UDP port `9`, and read-only Windows readiness checks (sleep state, adapter wake-armed status, Fast Startup, and BIOS/UEFI checklist).
+- If the network adapter is not yet armed to wake Windows, copy the generated PowerShell command from the Windows app and run it in an Administrator PowerShell window. Enable **Wake on LAN / Power On By PCI-E** and disable **ErP / EuP Ready** in BIOS/UEFI.
+- Install a free Wake-on-LAN Shortcuts helper on iPhone (such as **Actions** or **Wake Me Up**), create a Shortcut that sends a Magic Packet to the MAC and broadcast IP on port `9`, and save the Shortcut name in the phone's **PC power** tab. Optionally add that Shortcut to your iPhone Home Screen so it works even when Safari is closed.
+- When the PC sleeps and Safari goes offline, the cached non-secret Wake Profile (`monitor-wol-profile` in `localStorage`) shows **Wake PC (Shortcut)** and **Copy MAC**. Returning to Safari polls for up to 45 seconds and sends a one-shot keep-awake pulse (`/api/pc-power/awake`) once connected to clear Windows' 2-minute unattended-sleep timer.
+- Waking from sleep normally lands on the Windows Lock Screen. Displays, Audio and PC power work immediately, while Desktop viewing and input remain blocked until you unlock at the PC.
+
 ## Existing display controls
 
 Enable DDC/CI in the monitor menu for brightness. Laptop internal screens and some docks/adapters may not support it. Brightness cards distinguish requested settings from readback; failures restore the last confirmed reading and offer explicit retry. Rapid edits settle on the latest selection. Monitor IDs follow the current physical enumeration; refresh after cabling changes.
 
-Off/wake affects all displays, not PC power. Turning displays off is disabled while remote viewing is active. Wake resets the Windows display idle timer; keyboard/mouse recovery may still be needed. It does not unlock Windows or dismiss a screen saver. Requests time out after 12 seconds and may already have reached the PC; reconnect and inspect before retrying. Power state remains unconfirmed.
+Off/wake affects all displays, not PC power. Turning displays off and blanking are disabled while remote viewing is active. **Wake displays** unblanks any active overlay, resets Windows display/system idle timers (`ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED`), broadcasts `SC_MONITORPOWER = -1`, sends a zero-net mouse nudge when unlocked, and issues best-effort DDC/CI power-on (`VCP 0xD6 = 0x01`). **Re-detect displays** additionally calls `SetDisplayConfig` to re-probe DisplayPort monitors that dropped Hot-Plug Detect in deep sleep.
+
+**Blank screen (keep awake)** prevents monitors from hitting firmware Auto Power Off when left dark for long periods. An owned overlay worker covers all monitors with pure black, holds `ES_CONTINUOUS | ES_DISPLAY_REQUIRED` so the GPU never cuts signal, and dims supported DDC/CI monitors to `0%` (saving previous brightness in `%LocalAppData%\MonitorRemote\blank-brightness.json` for automatic restoration on wake, local escape, PC power transition, or next server start). Any local key press, mouse button, mouse movement (`> 12 px`), or screen lock dismisses the overlay immediately. If a monitor has already entered firmware hard power-off (LED completely off), software cannot wake it over standard HDMI/DisplayPort; use Blank screen or disable **Auto Power Off / Deep Sleep** in the monitor's OSD menu.
+
+Requests time out after 12 seconds and may already have reached the PC; reconnect and inspect before retrying. Power state remains unconfirmed.
 
 ## Network and packaging
 
@@ -164,7 +182,7 @@ HTTPS is optional and configured through environment variables (or `desktop.json
 
 The supported way to reach the PC away from home is **Tailscale**: install it on the PC and phone, run `tailscale cert <pc-name>.<tailnet>.ts.net`, convert the result to a PFX, list that hostname in `MONITOR_ALLOWED_HOSTS`, and open `https://<pc-name>.<tailnet>.ts.net:8766` on the phone. Do not forward a router port; the pairing code is not meant to protect an internet-facing service.
 
-Phones outside the home network (any address that is not loopback or private IPv4, including Tailscale `100.x` addresses) can enter the pairing code but must then be **approved on the PC**; the launcher shows a prompt. On a slow connection the screen quality steps down by itself (and back up when the link recovers, never above the quality you chose). Remote sessions last 2 hours (LAN sessions 12), allow 5 pairing attempts per 10 minutes, and every pairing, approval, revocation and permission change is appended to `%LocalAppData%\MonitorRemoteudit.log` (no secrets or typed text). `MONITOR_AUDIT_FILE` overrides the path.
+Phones outside the home network (any address that is not loopback or private IPv4, including Tailscale `100.x` addresses) must connect over **HTTPS** (plain remote HTTP is refused with `403`) and, after entering the pairing code, must be **approved on the PC**; the launcher shows a prompt. On a slow connection the screen quality steps down by itself (and back up when the link recovers, never above the quality you chose). Paired sessions are **persistent in memory by default** (no idle or 12h/2h expiry until you log out, revoke a device, renew with revocation, or restart the server), and the phone automatically reconnects with bounded backoff (2-30 s) without replaying mutations. To force finite lifetimes (12 hours home / 2 hours remote), toggle **Keep paired phones signed in (no timeout)** off under **Advanced** in the launcher (or set `MONITOR_PERSISTENT_SESSIONS=0`). Raw session tokens are never stored on disk or exposed in API/pipe responses. Remote pairing allows 5 attempts per 10 minutes, and every pairing, approval, revocation, session-policy change and permission change is appended to `%LocalAppData%\MonitorRemote\audit.log` (no secrets or typed text). `MONITOR_AUDIT_FILE` overrides the path.
 
 When the PC is locked, the Desktop tab says so. Wake the display from the Displays tab and unlock at the PC; entering a password from the phone is not supported (see `docs/UNLOCK_SPIKE.md`).
 

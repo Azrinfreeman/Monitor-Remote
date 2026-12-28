@@ -6,6 +6,26 @@ Repository: https://github.com/Azrinfreeman/Monitor-Remote
 Visibility: current GitHub repository settings are authoritative
 Default branch: main
 
+## Persistent phone sessions and security hardening — 2026-12-24
+
+Implemented [PERSISTENT_CONNECTION_AND_SECURITY_PLAN.md](PERSISTENT_CONNECTION_AND_SECURITY_PLAN.md):
+
+- **Persistent authorization (in memory by default):** `PairingState.cs` keeps sessions valid without 12h/2h expiry until logout, per-device revoke, revoke-all/renew, or server restart. No raw bearer tokens are written to disk. Toggle **Keep paired phones signed in (no timeout)** off under **Advanced** (or set `MONITOR_PERSISTENT_SESSIONS=0`) to force finite lifetimes immediately.
+- **Security & transport:** `Program.cs` omits `Max-Age`/`Expires` for persistent cookies while keeping `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` under HTTPS, and refuses non-LAN plain HTTP via `PairingState.RequestAllowed`. `ManagementReply`/`SessionView` expose `PersistentSessions`, `LastSeen`, and `Persistent` without leaking tokens.
+- **Reconnect supervisor:** `wwwroot/app.js` retries offline paired sessions with bounded exponential backoff (`2–30 s` + jitter), resets on reconnect, honors **Stop reconnecting**, cancels on logout/401, and never replays mutations.
+
+Validation (2026-12-24): Debug/Release builds passed with 0 warnings/errors; 120 PC power checks, 86 remote/audio checks, 38 packaged launcher checks (`tests/persistent-session-launcher-results.txt`), `smoke.mjs`, `frontend.mjs`, `power.mjs`, `features.mjs`, and 58 `design-checks.mjs` assertions passed. Portable package: `artifacts/MonitorRemote-win-x64-20261224-020759-f8fffcfc/MonitorRemote.Desktop.exe`. Real HTTPS `Secure`-cookie verification, two-device overnight trial, and visual inspection remain pending.
+
+## Display recovery, blank screen, and Wake-on-LAN (Tier 1) — 2026-12-23
+
+Implemented Slices 1A, 1B, and 2 from [DISPLAY_RECOVERY_AND_PC_WAKE_IMPLEMENTATION.md](DISPLAY_RECOVERY_AND_PC_WAKE_IMPLEMENTATION.md) (user chose Both, Tier 1, Wired Ethernet). Slice 3 (`--wake-relay`) is deferred.
+
+- **Multi-stage display wake and re-detect:** `Hardware.cs` upgrades `power wake` (`ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED`, `SC_MONITORPOWER -1`, zero-net `SendInput` nudge when unlocked, best-effort DDC/CI `VCP 0xD6 = 0x01`) and adds `power redetect` (`SetDisplayConfig`).
+- **Blank screen (keep monitor awake):** `Displays/DisplayBlankService.cs` runs an `OwnedJob`-managed `--blank-worker` pure-black virtual-desktop overlay with local key/mouse/lock escape and atomic DDC/CI brightness recovery marker (`MONITOR_BLANK_MARKER`). Enforces mutual exclusion with remote viewing, unblanks before PC power transitions, and exposes `displayBlanked` / `display:unblank` in the WinUI launcher and tray.
+- **Wake-on-LAN (Tier 1):** `Power/WakeOnLan.cs` (linked into `desktop/MonitorRemote.Desktop.csproj`) provides Magic Packet helpers, read-only Windows readiness checks (`GetPwrCapabilities`, `RegGetValueW` for `HiberbootEnabled`, `powercfg /devicequery`), `GET /api/pc-power/wol`, and `POST /api/pc-power/awake`. Phone UI caches only non-secret Wake Profile metadata, launches validated iPhone Shortcuts (`shortcuts://run-shortcut?name=...`), and runs bounded 45-second reconnect polling when returning to Safari.
+
+Validation (2026-12-23): server, checks, and WinUI x64 Debug/Release builds passed with 0 warnings/errors; 120 PC power checks, 79 remote/audio checks, 29 packaged launcher checks (`tests/display-wol-launcher-results.txt`), `smoke.mjs`, `frontend.mjs`, `power.mjs`, `features.mjs`, and 58 `design-checks.mjs` assertions passed. Portable package: `artifacts/MonitorRemote-win-x64-20261223-213028-405d2429/MonitorRemote.Desktop.exe`. Physical monitor/WoL hardware trials and browser/WinUI visual checks remain pending.
+
 ## Windows installer v1.1.0 — 2026-11-03
 
 Build the self-contained Windows x64 installer with `./build-installer.ps1 -Version 1.1.0` using .NET 10 and Inno Setup 6. The output is `artifacts/MonitorRemote-1.1.0-win-x64-Setup.exe`; generated payloads remain ignored. Distribution uses [GitHub Releases](https://github.com/Azrinfreeman/Monitor-Remote/releases/tag/v1.1.0) with the installer and `SHA256SUMS.txt` attached.

@@ -28,6 +28,7 @@ sealed class RemoteSessionManager : IDisposable {
     public event Action? SoundStopRequested;
     public volatile bool SoundListening;
     int poweringOff;
+    bool blanked;
     bool pcPowerTransition;
     public void BeginPcPowerTransition() {
         lock (sync) {
@@ -36,6 +37,22 @@ sealed class RemoteSessionManager : IDisposable {
         }
     }
     public void EndPcPowerTransition() { lock (sync) pcPowerTransition = false; }
+    public void BeginBlanking() {
+        lock (sync) {
+            if (session != null) {
+                throw new FeatureException(409, "Stop remote viewing before blanking displays.");
+            }
+            if (pcPowerTransition) {
+                throw new FeatureException(409, "A PC power transition is in progress.");
+            }
+            blanked = true;
+        }
+    }
+    public void EndBlanking() {
+        lock (sync) {
+            blanked = false;
+        }
+    }
     public RemoteSessionManager(PairingState pairing, bool viewing, bool controlling, bool audio, bool sound = false, NativeInput? input = null) {
         this.input = input ?? new NativeInput();
         this.pairing = pairing; allowViewing = viewing; allowInput = viewing && controlling; allowAudio = audio; allowSound = sound;
@@ -48,6 +65,9 @@ sealed class RemoteSessionManager : IDisposable {
     public void EndPowerOff() { lock (sync) poweringOff = Math.Max(0, poweringOff - 1); }
     public bool AudioAllowed(string owner) { lock (sync) return !pcPowerTransition && allowAudio && pairing.Valid(owner); }
     public bool SoundAllowed(string owner) { lock (sync) return !pcPowerTransition && allowSound && pairing.Valid(owner); }
+    public bool AllowSound { get { lock (sync) return allowSound; } }
+    public bool AllowAudio { get { lock (sync) return allowAudio; } }
+    public bool PcPowerTransition { get { lock (sync) return pcPowerTransition; } }
     public bool AdmitSound(string owner, Action admission) {
         lock (sync) { if (pcPowerTransition || !allowSound || !pairing.Valid(owner)) return false; admission(); return true; }
     }
@@ -83,6 +103,7 @@ sealed class RemoteSessionManager : IDisposable {
             if (!pairing.Valid(owner)) throw new FeatureException(401, "Pair with the PC again.");
             if (!allowViewing) throw new FeatureException(403, "Enable Allow screen viewing in the PC app.");
             if (pcPowerTransition) throw new FeatureException(409, "A PC power transition is in progress.");
+            if (blanked) throw new FeatureException(409, "Displays are blanked. Wake displays before viewing.");
             if (poweringOff != 0) throw new FeatureException(503, "A display-off request is in progress. Wake displays before viewing.");
             if (session != null) throw new FeatureException(409, "Another remote session is active. Stop it on the PC or its phone first.");
             if (input.HeldCount != 0) throw new FeatureException(503, "Previous input cleanup is pending. Return to the normal Windows desktop and retry.");

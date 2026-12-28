@@ -1,13 +1,135 @@
 ﻿const $ = id => document.getElementById(id);
 const cards = new Map();
 let epoch = 0, paired = false, loading = false, pairing = false, powerBusy = false, loggingOut = false;
-let connection = 'connecting', resumePending = false;
+let connection = 'connecting', resumePending = false, displayBlanked = false;
+let wakeTimer = null, wakeDeadline = 0, sendAwakeAfterReconnect = false;
+let reconnectTimer = null, reconnectAttempt = 0, reconnectSuppressed = false;
+const reconnectBaseMs = 2000, reconnectMaxMs = 30000;
 const activeRequests = new Set();
+const powerActionIds = ['off', 'wake', 'redetect', 'blank'];
+function readLocal(key) {
+  try { return window.localStorage?.getItem(key) || null; } catch { return null; }
+}
+function readCachedWol() {
+  const raw = readLocal('monitor-wol-profile');
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.mac === 'string' && parsed.mac.length > 0) return parsed;
+  } catch { /* ignore invalid cache */ }
+  return null;
+}
+function sanitizeShortcutName(name) {
+  if (typeof name !== 'string') return null;
+  const cleaned = name.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (!cleaned || cleaned.length > 80) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) return null;
+  return cleaned;
+}
+function buildShortcutUrl(name) {
+  const safe = sanitizeShortcutName(name);
+  if (!safe) return null;
+  return 'shortcuts://run-shortcut?name=' + encodeURIComponent(safe);
+}
+function stopWakeWait() {
+  if (wakeTimer) { clearInterval(wakeTimer); wakeTimer = null; }
+  wakeDeadline = 0;
+  const cancelBtn = $('sleep-wait-cancel');
+  if (cancelBtn) cancelBtn.hidden = true;
+}
+function updateSleepRecovery() {
+  const box = $('sleep-recovery');
+  if (!box) return;
+  const profile = readCachedWol();
+  const waiting = wakeDeadline > Date.now();
+  const show = (connection === 'offline' || waiting) && connection !== 'connected' && profile !== null;
+  box.hidden = !show;
+  if (!show) return;
+  const shortcut = sanitizeShortcutName(readLocal('monitor-wol-shortcut'));
+  const shortcutBtn = $('sleep-wake-shortcut');
+  if (shortcutBtn) shortcutBtn.hidden = !shortcut;
+  const note = $('sleep-recovery-note');
+  if (note) {
+    if (wakeDeadline > Date.now()) {
+      const remaining = Math.max(0, Math.ceil((wakeDeadline - Date.now()) / 1000));
+      note.textContent = 'Waiting for ' + (profile.pcName || 'PC') + ' to wake… (' + remaining + 's left). MAC ' + profile.mac + '.';
+    } else {
+      note.textContent = (profile.pcName || 'PC') + ' may be asleep. MAC ' + profile.mac + ' · Broadcast ' + (profile.broadcast || 'subnet') + ' · Port ' + (profile.port || 9) + '.';
+    }
+  }
+  const cancelBtn = $('sleep-wait-cancel');
+  if (cancelBtn) cancelBtn.hidden = wakeDeadline <= Date.now();
+}
+function startWakeWait() {
+  stopWakeWait();
+  wakeDeadline = Date.now() + 45000;
+  sendAwakeAfterReconnect = true;
+  updateSleepRecovery();
+  wakeTimer = setInterval(() => {
+    if (connection === 'connected') {
+      stopWakeWait();
+      updateSleepRecovery();
+      return;
+    }
+    if (Date.now() >= wakeDeadline) {
+      sendAwakeAfterReconnect = false;
+      stopWakeWait();
+      const note = $('sleep-recovery-note');
+      if (note) note.textContent = 'PC did not respond within 45 seconds. Confirm Ethernet WoL and BIOS settings, then try again.';
+      return;
+    }
+    updateSleepRecovery();
+    if (!document.hidden && !loading && !pairing && !loggingOut) load();
+  }, 2000);
+}
+function stopReconnectSupervisor() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  const stopBtn = $('stop-reconnect');
+  if (stopBtn) stopBtn.hidden = true;
+}
+function computeReconnectDelay(attempt) {
+  const raw = Math.min(reconnectMaxMs, reconnectBaseMs * Math.pow(2, Math.max(0, attempt)));
+  const factor = typeof Math.random === 'function' ? 0.85 + Math.random() * 0.3 : 1;
+  return Math.round(raw * factor);
+}
+function scheduleReconnect() {
+  if (!paired || reconnectSuppressed || wakeDeadline > Date.now() || document.hidden || connection !== 'offline') {
+    return;
+  }
+  if (reconnectTimer) return;
+  const delay = computeReconnectDelay(reconnectAttempt);
+  reconnectAttempt++;
+  const stopBtn = $('stop-reconnect');
+  if (stopBtn) stopBtn.hidden = false;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (paired && !reconnectSuppressed && wakeDeadline <= Date.now() && !document.hidden && connection === 'offline' && !loading && !pairing && !loggingOut) {
+      load();
+    }
+  }, delay);
+}
 function setConnection(state, text) {
   connection = state;
   $('status').dataset.state = state;
   $('status').textContent = text;
+  if (state === 'connected') {
+    stopWakeWait();
+    stopReconnectSupervisor();
+    reconnectAttempt = 0;
+    reconnectSuppressed = false;
+  } else if (state === 'unpaired') {
+    stopWakeWait();
+    stopReconnectSupervisor();
+    reconnectAttempt = 0;
+    reconnectSuppressed = false;
+  } else if (state === 'offline') {
+    scheduleReconnect();
+  }
   updateControls();
+  updateSleepRecovery();
   window.monitorFeatures?.connection(state);
 }
 function stopCards() {
@@ -29,10 +151,19 @@ function updateControls() {
   const unavailable = !paired || connection !== 'connected';
   $('refresh').disabled = unavailable || isBusy();
   $('logout').disabled = !paired || loading || powerBusy;
-  for (const id of ['off', 'wake']) $(id).disabled = unavailable || isBusy() || id === 'off' && !!window.monitorFeatures?.remoteActive;
+  for (const id of powerActionIds) {
+    const button = $(id);
+    if (!button) continue;
+    const blockedByRemote = (id === 'off' || id === 'blank') && !!window.monitorFeatures?.remoteActive;
+    button.disabled = unavailable || isBusy() || blockedByRemote;
+  }
   $('connect').disabled = pairing || loading || loggingOut;
   $('retry-connection').hidden = connection !== 'offline';
   $('retry-connection').disabled = loading || pairing || loggingOut;
+  const stopReconnectBtn = $('stop-reconnect');
+  if (stopReconnectBtn) {
+    stopReconnectBtn.hidden = !paired || connection !== 'offline' || reconnectSuppressed || !reconnectTimer;
+  }
   for (const card of cards.values()) {
     const disabled = unavailable || loading || powerBusy || !card.supported;
     card.slider.disabled = disabled;
@@ -173,8 +304,25 @@ async function load() {
     const health = await api('status'), monitors = await api('monitors');
     if (requestEpoch !== epoch) return;
     reconcile(monitors); paired = true; $('pair').hidden = true; $('controls').hidden = false;
+    const wasBlanked = displayBlanked;
+    displayBlanked = !!health.displayBlanked;
+    if (displayBlanked) {
+      $('power-status').textContent = 'Displays are blanked (monitor kept awake). Tap Wake displays to restore.';
+    } else if (wasBlanked) {
+      $('power-status').textContent = 'Displays are no longer blanked. Visible display state is unconfirmed.';
+    }
     window.monitorFeatures?.health(health);
+    const policyEl = $('session-policy');
+    if (policyEl && health.sessionPolicy) {
+      policyEl.textContent = health.sessionPolicy === 'finite'
+        ? 'Session policy: Finite (12h home / 2h remote).'
+        : 'Session policy: Persistent until revoked or server restart.';
+    }
     setConnection('connected', health.simulated ? 'Connected · Demo mode — no hardware commands' : 'Connected to your PC');
+    if (sendAwakeAfterReconnect) {
+      sendAwakeAfterReconnect = false;
+      api('pc-power/awake', {}).catch(() => {});
+    }
   } catch (error) {
     if (requestEpoch === epoch && connection !== 'offline') setConnection('offline', error.message + ' Reconnect to try again.');
   } finally { loading = false; idle(); }
@@ -201,7 +349,22 @@ $('pair').onsubmit = async event => {
   if (success) await load();
 };
 $('refresh').onclick = () => { if (!$('refresh').disabled) load(); };
-$('retry-connection').onclick = () => load();
+$('retry-connection').onclick = () => {
+  reconnectSuppressed = false;
+  reconnectAttempt = 0;
+  stopReconnectSupervisor();
+  load();
+};
+const stopReconnectBtn = $('stop-reconnect');
+if (stopReconnectBtn) {
+  stopReconnectBtn.onclick = () => {
+    reconnectSuppressed = true;
+    stopReconnectSupervisor();
+    if (connection === 'offline') {
+      $('status').textContent = 'Automatic reconnect paused. Tap Reconnect when ready.';
+    }
+  };
+}
 $('logout').onclick = async () => {
   if ($('logout').disabled) return;
   if (window.powerUI?.pending && !confirm('A PC power task is still scheduled. Disconnecting leaves it running. Continue?')) return;
@@ -211,19 +374,72 @@ $('logout').onclick = async () => {
   catch (error) { report(error); }
   finally { loggingOut = false; updateControls(); }
 };
-for (const state of ['off', 'wake']) $(state).onclick = async () => {
-  if ($(state).disabled || powerBusy) return;
-  if (state === 'off' && !confirm('Turn off all PC displays? The PC must stay awake for phone access.')) return;
-  const requestEpoch = epoch; powerBusy = true; updateControls();
-  $('power-status').textContent = state === 'off' ? 'Requesting displays off…' : 'Requesting wake…';
-  try {
-    await api('displays/power', { state });
-    if (requestEpoch === epoch) $('power-status').textContent = 'Request sent. Visible display state is unconfirmed.';
-  } catch (error) { if (requestEpoch === epoch) $('power-status').textContent = error.message; }
-  finally { powerBusy = false; idle(); }
-};
+for (const state of powerActionIds) {
+  const button = $(state);
+  if (!button) continue;
+  button.onclick = async () => {
+    if (button.disabled || powerBusy) return;
+    if (state === 'off' && !confirm('Turn off all PC displays? The PC must stay awake for phone access.')) return;
+    const requestEpoch = epoch; powerBusy = true; updateControls();
+    const pendingText = state === 'off' ? 'Requesting displays off…'
+      : state === 'blank' ? 'Blanking displays (keeping monitors awake)…'
+      : state === 'redetect' ? 'Re-detecting displays and requesting wake…'
+      : 'Requesting wake…';
+    $('power-status').textContent = pendingText;
+    try {
+      const payload = state === 'blank' ? { state, dimBrightness: true } : { state };
+      const result = await api('displays/power', payload);
+      if (requestEpoch === epoch) {
+        if (state === 'blank') {
+          displayBlanked = result.blanked !== false;
+          $('power-status').textContent = result.warning || 'Displays are blanked (monitor kept awake). Tap Wake displays or move the PC mouse to restore.';
+        } else {
+          displayBlanked = false;
+          $('power-status').textContent = state === 'redetect'
+            ? 'Display re-detect and wake sent. Visible display state is unconfirmed.'
+            : 'Request sent. Visible display state is unconfirmed.';
+        }
+      }
+    } catch (error) { if (requestEpoch === epoch) $('power-status').textContent = error.message; }
+    finally { powerBusy = false; idle(); }
+  };
+}
+const sleepShortcutBtn = $('sleep-wake-shortcut');
+if (sleepShortcutBtn) {
+  sleepShortcutBtn.onclick = () => {
+    const url = buildShortcutUrl(readLocal('monitor-wol-shortcut'));
+    if (!url) return;
+    startWakeWait();
+    if (window.location) window.location.href = url;
+  };
+}
+const sleepCopyMacBtn = $('sleep-copy-mac');
+if (sleepCopyMacBtn) {
+  sleepCopyMacBtn.onclick = async () => {
+    const profile = readCachedWol();
+    if (!profile) return;
+    try {
+      await navigator.clipboard?.writeText(profile.mac);
+      const note = $('sleep-recovery-note');
+      if (note) note.textContent = 'Copied MAC ' + profile.mac + '. Paste it into your Wake-on-LAN app on home Wi-Fi.';
+    } catch {
+      const note = $('sleep-recovery-note');
+      if (note) note.textContent = 'MAC: ' + profile.mac + ' (copy manually).';
+    }
+    startWakeWait();
+  };
+}
+const sleepWaitCancelBtn = $('sleep-wait-cancel');
+if (sleepWaitCancelBtn) {
+  sleepWaitCancelBtn.onclick = () => {
+    sendAwakeAfterReconnect = false;
+    stopWakeWait();
+    updateSleepRecovery();
+  };
+}
 function resume() {
   if (document.hidden) return;
+  stopReconnectSupervisor();
   resumePending = false; load();
 }
 document.addEventListener('visibilitychange', resume);
@@ -235,5 +451,9 @@ window.addEventListener('offline', () => {
   if (powerBusy) $('power-status').textContent = 'Connection lost. The request may have reached the PC; visible state is unconfirmed.';
   setConnection('offline', 'Wi-Fi appears offline. Reconnect when your PC is reachable.');
 });
-window.monitorApp = { api, report, updateControls, get connected() { return paired && connection === 'connected'; } };
+window.monitorApp = {
+  api, report, updateControls, sanitizeShortcutName, buildShortcutUrl,
+  get connected() { return paired && connection === 'connected'; },
+  get reconnectAttempt() { return reconnectAttempt; }
+};
 load();

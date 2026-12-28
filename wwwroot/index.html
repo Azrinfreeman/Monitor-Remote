@@ -38,6 +38,8 @@
   <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
   <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M7.2 6.5a7.5 7.5 0 1 0 9.6 0"/></symbol>
   <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></symbol>
 </svg>
 
 <div id="bar" class="bar glass" aria-hidden="true">Monitor Remote</div>
@@ -46,7 +48,18 @@
     <h1>Monitor Remote</h1>
     <button id="more" class="icon-button" aria-label="Connection options" aria-haspopup="dialog" aria-controls="more-sheet"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
     <p id="status" class="status" role="status" aria-live="polite" data-state="connecting">Connecting…</p>
-    <button id="retry-connection" class="secondary" hidden>Reconnect</button>
+    <div class="remote-actions">
+      <button id="retry-connection" class="secondary" hidden>Reconnect</button>
+      <button id="stop-reconnect" class="secondary" type="button" hidden>Stop reconnecting</button>
+    </div>
+    <div id="sleep-recovery" class="sleep-recovery" hidden>
+      <p id="sleep-recovery-note" class="monitor-note" role="status">PC may be asleep. Wake it on home Wi-Fi using your Shortcut or a Wake-on-LAN app.</p>
+      <div class="remote-actions">
+        <button id="sleep-wake-shortcut" type="button" hidden>Wake PC (Shortcut)</button>
+        <button id="sleep-copy-mac" class="secondary" type="button">Copy MAC</button>
+        <button id="sleep-wait-cancel" class="secondary" type="button" hidden>Stop waiting</button>
+      </div>
+    </div>
   </header>
 
   <form id="pair" class="pairing" hidden>
@@ -77,9 +90,12 @@
         <h2 class="group-title">Power</h2>
         <div class="list-body">
           <button id="wake" class="row-button">Wake displays<svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg></button>
+          <button id="redetect" class="row-button">Re-detect displays<svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+          <button id="blank" class="row-button">Blank screen (keep awake)<svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg></button>
           <button id="off" class="row-button danger">Turn displays off<svg class="icon" aria-hidden="true"><use href="#i-power"/></svg></button>
         </div>
         <p id="power-status" class="monitor-note group-foot" role="status">The PC stays running. Visible display state is unconfirmed.</p>
+        <p class="monitor-note group-foot">Blank screen keeps the video signal on so monitors do not auto power off. Move the PC mouse or press a key to restore. For full standby, turn off Auto Power Off in the monitor menu.</p>
       </section>
     </div>
 
@@ -135,7 +151,11 @@
         <h2>Listen on this phone</h2>
         <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
         <label class="switch-row" for="listen-mute"><span>Mute PC speakers while listening</span><input id="listen-mute" type="checkbox" role="switch"></label>
-        <button id="listen-toggle">Listen to PC sound</button>
+        <div class="listen-actions">
+          <button id="listen-toggle">Listen to PC sound</button>
+          <button id="listen-stop-reconnect" class="secondary" type="button" hidden>Stop reconnecting</button>
+        </div>
+        <p id="listen-state" class="monitor-note" role="status" hidden></p>
         <p id="listen-note" class="monitor-note" role="status">Enable Allow PC sound streaming in the PC app first. Everything the PC plays is sent, including notifications.</p>
       </article>
       <article>
@@ -183,6 +203,23 @@
       <button id="pc-power-refresh" class="plain" type="button">Refresh power status</button>
       <p id="pc-power-result" class="group-foot" role="status"></p>
       <button id="pc-power-dismiss" class="plain" type="button" hidden>Dismiss unconfirmed result</button>
+      <article id="wol-card" aria-label="Wake PC from sleep">
+        <h2>Wake from sleep (Wake-on-LAN)</h2>
+        <p id="wol-summary" class="monitor-note">Refresh to read this PC's network adapter for Wake-on-LAN.</p>
+        <p id="wol-checks" class="monitor-note wol-checks"></p>
+        <div class="remote-actions">
+          <button id="wol-copy-mac" class="secondary" type="button" disabled>Copy MAC</button>
+          <button id="wol-copy-broadcast" class="secondary" type="button" disabled>Copy broadcast</button>
+          <button id="wol-refresh" class="secondary" type="button">Refresh WoL</button>
+        </div>
+        <label for="wol-shortcut-name">iPhone Shortcut name (optional)</label>
+        <input id="wol-shortcut-name" type="text" maxlength="80" autocomplete="off" placeholder="Example: Wake My PC">
+        <div class="remote-actions">
+          <button id="wol-shortcut-save" class="secondary" type="button">Save Shortcut</button>
+          <button id="wol-shortcut-launch" type="button" hidden>Test Shortcut</button>
+        </div>
+        <p id="wol-note" class="monitor-note">Safari cannot send Wake-on-LAN UDP packets directly. Install a free Shortcuts WoL helper (Actions or Wake Me Up) on home Wi-Fi, send a Magic Packet to the MAC and broadcast IP on port 9, and optionally add that Shortcut to your Home Screen.</p>
+      </article>
     </section>
   </section>
   <p class="footnote">Keep your PC awake and on the same home Wi-Fi. Connections from outside your home network are refused.</p>
@@ -192,6 +229,7 @@
 <div id="more-sheet" class="sheet" role="dialog" aria-modal="true" aria-label="Connection options" hidden>
   <span class="sheet-handle" aria-hidden="true"></span>
   <h2>Connection</h2>
+  <p id="session-policy" class="monitor-note">Session policy: Persistent until revoked or server restart.</p>
   <div class="stack"><button id="refresh" class="secondary">Refresh readings</button><button id="logout" class="danger">Disconnect</button></div>
 </div>
 </body>

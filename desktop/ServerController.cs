@@ -31,6 +31,7 @@ sealed class ServerController : IDisposable {
             info.Environment["MONITOR_ALLOW_HTTP"] = prefs.AllowPlainHttp ? "1" : "0";
         }
         if (!string.IsNullOrWhiteSpace(prefs?.AllowedHosts)) info.Environment["MONITOR_ALLOWED_HOSTS"] = prefs.AllowedHosts;
+        info.Environment["MONITOR_PERSISTENT_SESSIONS"] = (prefs?.PersistentSessions ?? true) ? "1" : "0";
         info.Environment["MONITOR_MANAGEMENT_PIPE"] = pipe;
         info.Environment["MONITOR_MANAGEMENT_SECRET"] = secret;
         // The child waits for job assignment before it can create workers.

@@ -11,21 +11,30 @@ function setup() {
   }
   const get = id => elements.get(id);
   get('pc-power-action').value = 'shutdown'; get('pc-power-mode').value = 'now'; get('pc-power-hours').value = '0'; get('pc-power-minutes').value = '30';
-  const requests = [], timers = [], confirmations = [], storage = new Map(), listeners = {};
+  const requests = [], timers = [], confirmations = [], storage = new Map(), local = new Map(), listeners = {};
   const app = {connected:true, api(path, data) { return new Promise((resolve, reject) => requests.push({path, data, resolve, reject})); }};
   const document = {hidden:false, getElementById:get, addEventListener(name, fn) { listeners[name] = fn; }};
   // getRandomValues path also works on trusted-LAN HTTP, where randomUUID may be unavailable.
-  const window = {monitorApp:app, crypto:{getRandomValues:array=>webcrypto.getRandomValues(array)}};
-  const context = vm.createContext({document, window, Date, console, Uint8Array, Number, Math,
+  const window = {monitorApp:app, crypto:{getRandomValues:array=>webcrypto.getRandomValues(array)}, localStorage:{getItem:key=>local.get(key)??null,setItem:(key,value)=>local.set(key,value),removeItem:key=>local.delete(key)}};
+  const context = vm.createContext({document, window, Date, console, Uint8Array, Number, Math, encodeURIComponent,
     sessionStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     confirm:text=>{confirmations.push(text); return true;}, setInterval(fn, ms) { timers.push({fn,ms}); }});
   vm.runInContext(readFileSync(new URL('../wwwroot/power.js', import.meta.url), 'utf8'), context);
-  return {get, requests, timers, confirmations, storage, app, document, window, listeners};
+  return {get, requests, timers, confirmations, storage, local, app, document, window, listeners};
 }
 const tick = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const snapshot = () => ({available:true, allowPower:true, sleepSupported:true, pcName:'Test PC', serverNowUtc:new Date().toISOString(), pcLocalTime:new Date().toISOString(), timeZoneId:'UTC', timeZoneName:'UTC', current:null, history:[], simulated:true});
+const wolSnapshot = () => ({available:true, simulated:true, pcName:'Test PC', primary:{name:'Ethernet',description:'Demo NIC',type:'ethernet',mac:'02:00:00:00:00:01',ipv4:'192.0.2.10',subnetMask:'255.255.255.0',broadcast:'192.0.2.255',port:9,recommended:true,wakeArmed:'armed',note:null}, checks:[{id:'sleep_state',label:'Sleep mode',status:'ready',detail:'S3 ready'}], generatedAtUtc:new Date().toISOString()});
 const task = (requestId='previous') => ({id:'task-id', requestId, action:'shutdown', mode:'now', state:'pending', revision:1, dueAtUtc:new Date(Date.now()+60000).toISOString(), dueAtLocal:'2026-11-04T23:30:00+08:00'});
-async function load(ui, state=snapshot()) { ui.window.powerUI.tab(true); ui.requests.at(-1).resolve(state); await tick(); }
+async function load(ui, state=snapshot()) {
+  ui.window.powerUI.tab(true);
+  ui.requests.at(-1).resolve(state);
+  await tick();
+  if (ui.requests.at(-1)?.path === 'pc-power/wol') {
+    ui.requests.at(-1).resolve(wolSnapshot());
+    await tick();
+  }
+}
 
 {
   const ui=setup(); await load(ui);
@@ -126,5 +135,24 @@ for (const lost of [false,true]) {
   ui.get('pc-power-refresh').onclick(); ui.requests.at(-1).resolve({...snapshot(),current:{...task(),state:'dispatching'}}); await tick();
   assert(ui.get('pc-power-cancel').disabled);
   console.log('PASS: restored task stays paused and dispatched task cannot promise cancellation');
+}
+{
+  const ui=setup(); await load(ui);
+  const cached = JSON.parse(ui.local.get('monitor-wol-profile'));
+  assert.equal(cached.mac, '02:00:00:00:00:01');
+  assert.equal(cached.broadcast, '192.0.2.255');
+  assert.equal(cached.port, 9);
+  assert(!('token' in cached) && !('code' in cached));
+  ui.get('wol-shortcut-name').value = 'javascript:alert(1)';
+  ui.get('wol-shortcut-save').onclick();
+  assert.equal(ui.local.get('monitor-wol-shortcut'), undefined, 'URL schemes rejected as Shortcut names');
+  ui.get('wol-shortcut-name').value = 'data:text/html,hi';
+  ui.get('wol-shortcut-save').onclick();
+  assert.equal(ui.local.get('monitor-wol-shortcut'), undefined, 'data URL rejected as Shortcut name');
+  ui.get('wol-shortcut-name').value = 'Wake My PC\u0007';
+  ui.get('wol-shortcut-save').onclick();
+  assert.equal(ui.local.get('monitor-wol-shortcut'), 'Wake My PC', 'control chars stripped from Shortcut name');
+  assert.equal(ui.get('wol-shortcut-launch').hidden, false);
+  console.log('PASS: WoL profile caches non-secret metadata and validates Shortcut names');
 }
 console.log('PASS: PC power frontend checks. Synthetic DOM and transport; no native power.');

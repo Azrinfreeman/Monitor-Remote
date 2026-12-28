@@ -26,11 +26,12 @@ public sealed partial class MainWindow : Window {
     readonly ServerController server = new();
     readonly DispatcherQueueTimer timer;
     readonly Tray tray;
-    bool busy, exiting, ready, applyingPermissions, remoteActive, approving, soundActive, shown;
+    bool busy, exiting, ready, applyingPermissions, remoteActive, approving, soundActive, displayBlanked, shown;
     int activePort;
     DateTimeOffset? expires;
     string pairingCode = "", shownQr = "", shownSessions = "";
     PowerTaskView? powerTask;
+    WolProfileResponse? wolProfile;
     string? warnedPowerTask;
 
     public MainWindow() {
@@ -46,6 +47,7 @@ public sealed partial class MainWindow : Window {
         tray.Activate = RestoreWindow;
         tray.Items = () => [(1, "Show window", true), (0, "", true), (2, "Start server", !busy && !exiting && !server.Running), (3, "Stop server", !busy && !exiting && server.Running),
             (4, "Stop remote session", ready && remoteActive && !busy && !exiting),
+            (8, "Unblank displays", ready && displayBlanked && !busy && !exiting),
             (7, "Cancel power task", ready && powerTask?.State is "pending" or "paused"), (0, "", true), (5, "Open controller", ready), (6, "Exit", true)];
         tray.Command = id => DispatcherQueue.TryEnqueue(async () => {
             switch (id) {
@@ -56,6 +58,7 @@ public sealed partial class MainWindow : Window {
                 case 5: OpenController(); break;
                 case 6: await ExitApp(); break;
                 case 7: await Execute(CancelPower); break;
+                case 8: await Execute(async () => Apply(await server.Send("display:unblank"))); break;
             }
         });
 
@@ -65,6 +68,7 @@ public sealed partial class MainWindow : Window {
 
         PortBox.Value = prefs.Port;
         AutoStartToggle.IsOn = prefs.AutoStart;
+        PersistentSessionsToggle.IsOn = prefs.PersistentSessions;
         CertPathBox.Text = prefs.TlsCertificatePath ?? ""; CertPasswordBox.Password = prefs.TlsCertificatePassword ?? "";
         HostsBox.Text = prefs.AllowedHosts ?? ""; TlsPortBox.Value = prefs.TlsPort; PlainHttpToggle.IsOn = prefs.AllowPlainHttp;
         CertPathBox.LostFocus += (_, _) => { prefs.TlsCertificatePath = CertPathBox.Text.Trim(); Save(); UpdateUrl(); };
@@ -92,6 +96,18 @@ public sealed partial class MainWindow : Window {
                 await Execute(async () => Apply(await server.Send(command + (toggle.IsOn ? ":on" : ":off"))));
             };
         RemoteStopButton.Click += async (_, _) => await Execute(async () => Apply(await server.Send("remote:stop")));
+        UnblankButton.Click += async (_, _) => await Execute(async () => Apply(await server.Send("display:unblank")));
+        RefreshWolButton.Click += (_, _) => RefreshWol();
+        CopyWolProfileButton.Click += (_, _) => {
+            if (wolProfile?.Primary is { } primary) {
+                Copy($"PC: {wolProfile.PcName}\r\nAdapter: {primary.Name} ({primary.Type})\r\nMAC: {primary.Mac}\r\nBroadcast: {primary.Broadcast}\r\nPort: {primary.Port}");
+            }
+        };
+        CopyWolCommandButton.Click += (_, _) => {
+            if (!string.IsNullOrWhiteSpace(wolProfile?.SetupCommand)) {
+                Copy(wolProfile.SetupCommand);
+            }
+        };
         CancelPowerButton.Click += async (_, _) => await Execute(CancelPower);
         ResumePowerButton.Click += async (_, _) => await Execute(async () => {
             if (powerTask is not { State: "paused" } task) return;
@@ -105,6 +121,20 @@ public sealed partial class MainWindow : Window {
         RefreshAddressesButton.Click += (_, _) => RefreshAddresses();
         AddressBox.SelectionChanged += (_, _) => { prefs.Address = (AddressBox.SelectedItem as AddressChoice)?.Address; Save(); UpdateUrl(); };
         AutoStartToggle.Toggled += (_, _) => { prefs.AutoStart = AutoStartToggle.IsOn; Save(); };
+        PersistentSessionsToggle.Toggled += async (_, _) => {
+            if (applyingPermissions) return;
+            prefs.PersistentSessions = PersistentSessionsToggle.IsOn;
+            Save();
+            if (ready) {
+                var command = PersistentSessionsToggle.IsOn ? "sessions:persistent:on" : "sessions:persistent:off";
+                await Execute(async () => {
+                    Apply(await server.Send(command));
+                    Log("Session policy set to " + (PersistentSessionsToggle.IsOn ? "persistent (no timeout)." : "finite (12h home / 2h remote)."));
+                });
+            } else {
+                UpdateSessionPolicyText(prefs.PersistentSessions);
+            }
+        };
         PortBox.ValueChanged += (_, args) => { if (!double.IsNaN(args.NewValue)) { prefs.Port = (int)args.NewValue; Save(); } };
         var updatingSignIn = false;
         SignInToggle.Toggled += (_, _) => {
@@ -126,7 +156,7 @@ public sealed partial class MainWindow : Window {
         };
         Activated += async (_, _) => {
             if (shown) return;
-            shown = true; RefreshAddresses(); timer.Start();
+            shown = true; RefreshAddresses(); RefreshWol(); timer.Start();
             if (prefs.AutoStart) await Execute(Start);
         };
         Clear(); SetStatus("Stopped", Gray);
@@ -199,7 +229,9 @@ public sealed partial class MainWindow : Window {
         expires = reply.Expires;
         applyingPermissions = true;
         ViewingToggle.IsOn = reply.AllowViewing; InputToggle.IsOn = reply.AllowInput; AudioToggle.IsOn = reply.AllowAudio; SoundToggle.IsOn = reply.AllowSound; PcPowerToggle.IsOn = reply.AllowPcPower;
+        PersistentSessionsToggle.IsOn = reply.PersistentSessions;
         applyingPermissions = false;
+        UpdateSessionPolicyText(reply.PersistentSessions);
         powerTask = reply.PowerTask;
         var powerText = reply.PowerError ?? (powerTask == null ? "No power task scheduled." : $"{powerTask.Action} · {powerTask.DueAtUtc.ToLocalTime():g} · {(powerTask.State == "paused" ? "Paused after server restart" : powerTask.State)}");
         if (PowerTaskText.Text != powerText) PowerTaskText.Text = powerText;
@@ -208,10 +240,12 @@ public sealed partial class MainWindow : Window {
             warnedPowerTask = warning.Id; tray.Balloon("PC power task due", $"{warning.Action} is due shortly. Open Monitor Remote to cancel.");
         }
         soundActive = reply.SoundActive;
+        displayBlanked = reply.DisplayBlanked;
         remoteActive = reply.RemoteState is "Remote control active" or "Screen sharing active" || soundActive;
-        var session = (reply.RemoteState ?? "Idle") + (reply.DisplayName == null ? "" : " · " + reply.DisplayName) + (soundActive ? " · Streaming PC sound" : "");
+        var session = (reply.RemoteState ?? "Idle") + (reply.DisplayName == null ? "" : " · " + reply.DisplayName) + (soundActive ? " · Streaming PC sound" : "") + (displayBlanked ? " · Displays blanked" : "");
         SessionText.Text = session; RemoteStatus.Text = session == "Idle" ? "Remote viewing idle" : session;
-        var trayText = "Monitor Remote · " + (reply.RemoteState ?? "Idle") + (soundActive ? " · sound" : "");
+        UnblankButton.Visibility = displayBlanked ? Visibility.Visible : Visibility.Collapsed;
+        var trayText = "Monitor Remote · " + (reply.RemoteState ?? "Idle") + (soundActive ? " · sound" : "") + (displayBlanked ? " · blanked" : "");
         tray.SetTip(trayText);
         UpdateUrl(); UpdateSessions(reply.Sessions ?? []);
         if (reply.Pending is { Length: > 0 } && !approving) { approving = true; _ = Approve(reply.Pending[0]); }
@@ -238,20 +272,34 @@ public sealed partial class MainWindow : Window {
     }
     void Clear() {
         ready = false; expires = null; pairingCode = ""; shownQr = ""; shownSessions = ""; SessionsList.ItemsSource = null; NoSessionsText.Visibility = Visibility.Visible; CodeText.Text = "—"; ExpiryText.Text = ""; UrlBox.Text = ""; QrImage.Opacity = 0; QrImage.Source = null;
-        applyingPermissions = true; ViewingToggle.IsOn = InputToggle.IsOn = AudioToggle.IsOn = SoundToggle.IsOn = PcPowerToggle.IsOn = false; applyingPermissions = false;
+        applyingPermissions = true; ViewingToggle.IsOn = InputToggle.IsOn = AudioToggle.IsOn = SoundToggle.IsOn = PcPowerToggle.IsOn = false; PersistentSessionsToggle.IsOn = prefs.PersistentSessions; applyingPermissions = false;
+        UpdateSessionPolicyText(prefs.PersistentSessions);
         powerTask = null; PowerTaskText.Text = "Power task status unavailable while server is stopped."; ResumePowerButton.Visibility = Visibility.Collapsed;
-        remoteActive = false; soundActive = false; SessionText.Text = "Idle"; RemoteStatus.Text = "Remote viewing idle"; tray.SetTip("Monitor Remote");
+        remoteActive = false; soundActive = false; displayBlanked = false; UnblankButton.Visibility = Visibility.Collapsed; SessionText.Text = "Idle"; RemoteStatus.Text = "Remote viewing idle"; tray.SetTip("Monitor Remote");
     }
     static string Device(string agent) =>
         agent.Contains("iPhone") ? "iPhone" : agent.Contains("iPad") ? "iPad" : agent.Contains("Android") ? "Android phone" : agent.Contains("Windows") ? "Windows browser" : agent.Contains("Macintosh") ? "Mac browser" : "Browser";
+    void UpdateSessionPolicyText(bool persistent) {
+        SessionPolicyText.Text = persistent
+            ? "Persistent sessions (until revoked or server restart)"
+            : "Finite sessions (12h home / 2h remote)";
+    }
     void UpdateSessions(SessionView[] sessions) {
-        var key = string.Join(",", sessions.Select(s => s.Id));
+        var key = string.Join(",", sessions.Select(s => $"{s.Id}:{(s.Persistent ? 1 : 0)}:{s.Expires?.ToUnixTimeSeconds() ?? 0}:{s.LastSeen?.ToLocalTime().ToString("HH:mm") ?? ""}"));
         NoSessionsText.Visibility = sessions.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         if (key == shownSessions) return;
         shownSessions = key;
-        SessionsList.ItemsSource = sessions.OrderByDescending(s => s.Started).Select(s => new SessionRow(s.Id,
-            (s.Remote ? "Away from home · " : "Home network · ") + s.Address,
-            Device(s.Label) + " · paired " + s.Started.ToLocalTime().ToString("HH:mm") + " · until " + s.Expires.ToLocalTime().ToString("HH:mm"))).ToList();
+        SessionsList.ItemsSource = sessions.OrderByDescending(s => s.Started).Select(s => {
+            var expiryText = s.Persistent || s.Expires == null
+                ? "until revoked"
+                : "until " + s.Expires.Value.ToLocalTime().ToString("HH:mm");
+            var seenText = s.LastSeen == null ? "" : " · active " + s.LastSeen.Value.ToLocalTime().ToString("HH:mm");
+            return new SessionRow(
+                s.Id,
+                (s.Remote ? "Away from home · " : "Home network · ") + s.Address,
+                Device(s.Label) + " · paired " + s.Started.ToLocalTime().ToString("HH:mm") + " · " + expiryText + seenText
+            );
+        }).ToList();
     }
     async void RevokeSession_Click(object sender, RoutedEventArgs e) {
         if (sender is not Button { Tag: string id }) return;
@@ -269,6 +317,35 @@ public sealed partial class MainWindow : Window {
         ResumePowerButton.IsEnabled = ready && idle && PcPowerToggle.IsOn && powerTask?.State == "paused";
         InputToggle.IsEnabled = ready && ViewingToggle.IsOn && idle;
         RemoteStopButton.IsEnabled = ready && remoteActive && idle;
+        UnblankButton.IsEnabled = ready && displayBlanked && idle;
+        CopyWolProfileButton.IsEnabled = wolProfile?.Primary != null;
+        CopyWolCommandButton.IsEnabled = !string.IsNullOrWhiteSpace(wolProfile?.SetupCommand);
+    }
+    void RefreshWol() {
+        try {
+            var profile = WakeOnLan.Inspect();
+            wolProfile = profile;
+            if (profile.Primary is { } primary) {
+                WolSummaryText.Text = $"{profile.PcName} · {primary.Name} ({primary.Type})\r\nMAC {primary.Mac} · Broadcast {primary.Broadcast} · UDP port {primary.Port}";
+            } else {
+                WolSummaryText.Text = "No eligible LAN adapter with a MAC address was found.";
+            }
+            var lines = new List<string>();
+            foreach (var item in profile.Checks) {
+                var tag = item.Status switch {
+                    "ready" => "[Ready]",
+                    "warning" => "[Note]",
+                    "action" => "[Action]",
+                    _ => "[Unknown]"
+                };
+                lines.Add($"{tag} {item.Label}: {item.Detail}");
+            }
+            WolChecksText.Text = string.Join("\r\n", lines);
+        } catch (Exception error) {
+            WolSummaryText.Text = "Could not inspect Wake-on-LAN readiness: " + error.Message;
+            WolChecksText.Text = "";
+        }
+        UpdateControls();
     }
     void RefreshAddresses() {
         var selected = prefs.Address;

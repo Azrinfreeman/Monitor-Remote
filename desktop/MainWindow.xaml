@@ -102,7 +102,10 @@
                             <StackPanel Spacing="10">
                                 <TextBlock Text="Remote session" Style="{StaticResource SectionTitle}" />
                                 <TextBlock x:Name="SessionText" Text="Idle" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                                <Button x:Name="RemoteStopButton" Content="Stop remote session" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="RemoteStopButton" Content="Stop remote session" />
+                                    <Button x:Name="UnblankButton" Content="Unblank displays" Visibility="Collapsed" AutomationProperties.AutomationId="UnblankDisplays" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
                         <Border Style="{StaticResource Card}">
@@ -119,6 +122,7 @@
                         <Border Style="{StaticResource Card}">
                             <StackPanel Spacing="8">
                                 <TextBlock Text="Paired phones" Style="{StaticResource SectionTitle}" />
+                                <TextBlock x:Name="SessionPolicyText" Text="Persistent sessions (until revoked or server restart)" FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="NoSessionsText" Text="No phones are paired." Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <ItemsControl x:Name="SessionsList">
                                     <ItemsControl.ItemTemplate>
@@ -148,6 +152,9 @@
                         <NumberBox x:Name="PortBox" Header="Port (applies on next start)" Minimum="1" Maximum="65535" SpinButtonPlacementMode="Compact" Width="200" HorizontalAlignment="Left" />
                         <ToggleSwitch x:Name="AutoStartToggle" Header="Start the server when this app opens" OnContent="On" OffContent="Off" />
                         <ToggleSwitch x:Name="SignInToggle" Header="Open this app at Windows sign-in" OnContent="On" OffContent="Off" />
+                        <ToggleSwitch x:Name="PersistentSessionsToggle" Header="Keep paired phones signed in (no timeout)" OnContent="Persistent" OffContent="Finite (12h / 2h)" />
+                        <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="Persistent sessions stay in memory until you log out, revoke a phone, renew with revocation, or restart the server. Turn off to force 12-hour home / 2-hour remote expiry." />
                         <TextBlock Text="Encrypted connection (HTTPS)" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,8,0,0" />
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
@@ -165,6 +172,14 @@
                                    Text="Applies on the next start. The QR code switches to the first allowed hostname over HTTPS. The password is stored encrypted for your Windows account." />
                         <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    Text="Connections are accepted only from this PC and your home network. Allow Private networks in Windows Firewall. Guest Wi-Fi, VPNs and a sleeping PC can block connections." />
+                        <TextBlock Text="Wake PC from sleep (Wake-on-LAN)" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,8,0,0" />
+                        <TextBlock x:Name="WolSummaryText" Text="Press Refresh to inspect Wake-on-LAN readiness." TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="WolChecksText" Text="" FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="RefreshWolButton" Content="Refresh WoL" />
+                            <Button x:Name="CopyWolProfileButton" Content="Copy Wake Profile" />
+                            <Button x:Name="CopyWolCommandButton" Content="Copy WoL command" />
+                        </StackPanel>
                         <TextBox x:Name="DiagnosticsBox" Header="Diagnostics" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" Height="120" FontFamily="Consolas" ScrollViewer.VerticalScrollBarVisibility="Auto" />
                         <StackPanel Orientation="Horizontal" Spacing="8">
                             <Button x:Name="CopyLogsButton" Content="Copy diagnostics" />
