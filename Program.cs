@@ -30,17 +30,22 @@ var pairing = new PairingState(audit: AuditLog.Write, persistentSessions: persis
 using var remote = new RemoteSessionManager(pairing, args.Contains("--allow-viewing"), args.Contains("--allow-input"), args.Contains("--allow-audio"), args.Contains("--allow-sound"));
 using var audio = new AudioControlService();
 using var sound = new SoundStreamService(remote, pairing, audio);
+using var mic = new PhoneMicrophone(pairing, remote);
 using var blank = new DisplayBlankService(remote);
 _ = sound.RecoverMute();
 _ = blank.RecoverBrightness();
 using var power = new PcPowerService(pairing, new PcPowerStore(), new WindowsPcPower(), async token => {
     remote.BeginPcPowerTransition();
+    await mic.StopForPower(token);
     await sound.StopForPower(token);
     await blank.StopForPower(token);
 }, remote.EndPcPowerTransition, allowed: args.Contains("--allow-pc-power"));
 builder.Services.AddSingleton<IHostedService>(power);
 var app = builder.Build();
-app.Lifetime.ApplicationStopping.Register(() => remote.Manage("remote:stop"));
+app.Lifetime.ApplicationStopping.Register(() => {
+    mic.SetAllowed(false);
+    remote.Manage("remote:stop");
+});
 var gate = new SemaphoreSlim(1);
 var pipeName = Environment.GetEnvironmentVariable("MONITOR_MANAGEMENT_PIPE");
 var pipeSecret = Environment.GetEnvironmentVariable("MONITOR_MANAGEMENT_SECRET");
@@ -56,7 +61,7 @@ app.Use(async (ctx, next) => {
     var secure = ctx.Request.IsHttps;
     var origin = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
     ctx.Response.Headers["Content-Security-Policy"] = $"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' {(secure ? "wss" : "ws")}://{ctx.Request.Host}; frame-ancestors 'none'";
-    var upgrade = ctx.WebSockets.IsWebSocketRequest && (ctx.Request.Path == "/api/remote/frames" || ctx.Request.Path == "/api/remote/control" || ctx.Request.Path == "/api/audio/stream");
+    var upgrade = ctx.WebSockets.IsWebSocketRequest && (ctx.Request.Path == "/api/remote/frames" || ctx.Request.Path == "/api/remote/control" || ctx.Request.Path == "/api/audio/stream" || ctx.Request.Path == "/api/audio/mic");
     if (ctx.WebSockets.IsWebSocketRequest && (!upgrade || ctx.Request.Headers.Origin != origin)) { ctx.Response.StatusCode = 403; return; }
     if (!upgrade && ctx.Request.Method != "GET" && (ctx.Request.Headers.Origin != origin || ctx.Request.Headers["X-Monitor-Request"] != "1")) { ctx.Response.StatusCode = 403; return; }
     if (ctx.Request.Path.StartsWithSegments("/api") && !ctx.Request.Path.StartsWithSegments("/api/pair") && (!ctx.Request.Cookies.TryGetValue("session", out var token) || !pairing.Valid(token))) { ctx.Response.StatusCode = 401; return; }
@@ -111,6 +116,7 @@ app.MapPost("/api/pc-power/awake", () => Command("power", "awake"));
 RemoteEndpoints.Map(app, remote);
 AudioEndpoints.Map(app, audio, remote);
 SoundStreamService.Map(app, sound);
+mic.Map(app);
 app.MapGet("/api/monitors", () => Command("list"));
 app.MapPost("/api/monitors/{id}/brightness", (string id, Brightness input) => int.TryParse(id, out var index) && index >= 0 && input.Value is >= 0 and <= 100 ? Command("brightness", id, input.Value.ToString()) : Task.FromResult<IResult>(Results.BadRequest(new { error = "Brightness must be 0–100 and monitor ID must be valid." })));
 app.MapPost("/api/displays/power", async (HttpContext ctx, Power input) => {
@@ -171,7 +177,7 @@ async Task<IResult> Command(params string[] command) {
     } finally { gate.Release(); }
 }
 await app.StartAsync();
-var management = pipeName != null && !string.IsNullOrEmpty(pipeSecret) ? LocalManagement.Run(app, pairing, remote, pipeName, pipeSecret, power, blank) : Task.CompletedTask;
+var management = pipeName != null && !string.IsNullOrEmpty(pipeSecret) ? LocalManagement.Run(app, pairing, remote, pipeName, pipeSecret, power, blank, mic) : Task.CompletedTask;
 await app.WaitForShutdownAsync();
 await management;
 record Pair(string Code);

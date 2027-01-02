@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 
@@ -59,6 +60,33 @@ static class LauncherChecks {
             Check(status.PersistentSessions, "persistent sessions enabled by default on launch");
             var pairedStatus = await server.Send("status");
             var cookieToken = handler.CookieContainer.GetCookies(http.BaseAddress!)["session"]?.Value ?? "";
+            var run = server.RunId;
+            var recovery = new ManagementRecovery();
+            using (var blocked = new NamedPipeClientStream(".", server.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous)) {
+                await blocked.ConnectAsync(3000);
+                var probeTask = server.Send("status");
+                Check((await http.GetAsync("/api/status")).IsSuccessStatusCode, "paired HTTP works while management is blocked");
+                try {
+                    await probeTask;
+                    throw new Exception("Expected a status timeout.");
+                } catch (OperationCanceledException) {
+                    recovery.Failed();
+                }
+            }
+            Check(recovery.Active && !recovery.Due, "lost status schedules recovery");
+            for (var attempt = 0; attempt < 8; attempt++) {
+                recovery.Failed();
+            }
+            Check(recovery.DelaySeconds == 30, "probe backoff capped at 30 seconds");
+            var recoveredStatus = await server.Send("status");
+            recovery.Reset();
+            Check(!recovery.Active && server.RunId == run && recoveredStatus.Sessions?.Single().Id == pairedStatus.Sessions?.Single().Id,
+                "management resumes without replacing the server or pairing");
+            using var large = new MemoryStream();
+            await ManagementProtocol.Write(large, recoveredStatus with { DisplayName = new string('x', 8192) }, CancellationToken.None);
+            large.Position = 0;
+            var decoded = await ManagementProtocol.Read<ManagementReply>(large, CancellationToken.None);
+            Check(decoded.DisplayName?.Length == 8192, "large status reply reads across chunks");
             var serializedReply = JsonSerializer.Serialize(pairedStatus);
             Check(pairedStatus.Sessions?.Length == 1 && pairedStatus.Sessions[0].Persistent && pairedStatus.Sessions[0].Expires == null, "paired device reports persistent non-expiring session");
             Check(cookieToken.Length > 0 && !serializedReply.Contains(cookieToken), "management reply never exposes raw session token");
@@ -85,6 +113,14 @@ static class LauncherChecks {
             Check((await server.Send("view:on")).AllowViewing && (await server.Send("input:on")).AllowInput && (await server.Send("audio:on")).AllowAudio, "local switches enable independent feature permissions");
             var audioResponse = await http.GetAsync("/api/audio/devices");
             Check(audioResponse.IsSuccessStatusCode && (await audioResponse.Content.ReadAsStringAsync()).Contains("demo-microphone"), "packaged synthetic audio endpoints available");
+            var identity = MonitorRemoteDesktop.LanCertificate.Create("127.0.0.1", powerRoot);
+            using var cert = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12FromFile(identity.Path, identity.Password);
+            Check(cert.HasPrivateKey && cert.MatchesHostname("127.0.0.1"), "generated LAN identity matches the selected IP");
+            Check(!(await server.Send("status")).AllowMic, "phone mic starts disabled");
+            Check((await server.Send("mic:on")).AllowMic, "local mic permission is independent");
+            var micStatus = await http.GetStringAsync("/api/audio/mic/status");
+            Check(micStatus.Contains("HTTPS"), "insecure phone mic setup rejected");
+            Check(!(await server.Send("remote:stop")).AllowMic, "stop disarms phone mic");
             var soundStatusOffText = await (await http.GetAsync("/api/audio/stream/status")).Content.ReadAsStringAsync();
             Check(soundStatusOffText.Contains("sound_permission_off") && !soundStatusOffText.Contains(cookieToken), "packaged audio readiness reports sound_permission_off without exposing token");
             Check((await server.Send("sound:on")).AllowSound, "local switch enables PC sound streaming");
@@ -136,6 +172,95 @@ static class LauncherChecks {
             listener.Start();
             Check(true, "closing job terminates owned server and frees port");
             listener.Stop();
+            using var secure = new ServerController();
+            var secureStatus = await secure.Start(port, new Preferences {
+                TlsCertificatePath = identity.Path,
+                TlsCertificatePassword = identity.Password,
+                AllowPlainHttp = false,
+                TlsPort = port
+            });
+            using var timeoutMic = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = timeoutMic.Token;
+            var origin = $"https://127.0.0.1:{port}";
+            var cookies = new CookieContainer();
+            using var https = new HttpClient(new HttpClientHandler {
+                CookieContainer = cookies,
+                ServerCertificateCustomValidationCallback = (_, leaf, _, _) => cert.Equals(leaf)
+            });
+            using var pairMic = new HttpRequestMessage(HttpMethod.Post, origin + "/api/pair");
+            pairMic.Headers.Add("Origin", origin);
+            pairMic.Headers.Add("X-Monitor-Request", "1");
+            pairMic.Content = System.Net.Http.Json.JsonContent.Create(new { code = secureStatus.Code });
+            using var paired = await https.SendAsync(pairMic, token);
+            Check(paired.IsSuccessStatusCode, "HTTPS pairing with the generated LAN server identity");
+            var endpoint = new Uri($"wss://127.0.0.1:{port}/api/audio/mic");
+            ClientWebSocket NewMic(string site) {
+                var socket = new ClientWebSocket();
+                socket.Options.Cookies = cookies;
+                socket.Options.RemoteCertificateValidationCallback = (_, leaf, _, _) => cert.Equals(leaf);
+                socket.Options.SetRequestHeader("Origin", site);
+                return socket;
+            }
+            async Task ExpectDenied(string site, string label) {
+                using var rejected = NewMic(site);
+                try {
+                    await rejected.ConnectAsync(endpoint, token);
+                    throw new Exception(label);
+                } catch (WebSocketException) {
+                    Check(true, label);
+                }
+            }
+            async Task<string> ReadMic(ClientWebSocket socket) {
+                var bytes = new byte[512];
+                var received = await socket.ReceiveAsync(bytes.AsMemory(), token);
+                return Encoding.UTF8.GetString(bytes, 0, received.Count);
+            }
+            await ExpectDenied(origin, "WSS microphone denied by default");
+            await secure.Send("mic:on");
+            await ExpectDenied("https://example.invalid", "cross-origin microphone denied");
+            using var mic = NewMic(origin);
+            await mic.ConnectAsync(endpoint, token);
+            Check(await ReadMic(mic) == "ready", "authorized demo microphone opens");
+            await ExpectDenied(origin, "second sender denied");
+            var frame = new byte[964];
+            for (var index = 0; index < 10; index++) {
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(frame, index);
+                await mic.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, token);
+            }
+            Check(await ReadMic(mic) == "live", "ten PCM frames activate simulated B1");
+            await mic.SendAsync("restore"u8.ToArray().AsMemory(), WebSocketMessageType.Text, true, token);
+            Check((await ReadMic(mic)).Contains("restored"), "explicit stop restores simulated B1");
+            await mic.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", token);
+            async Task WaitForRelease() {
+                while ((await secure.Send("status")).MicSender != null) {
+                    await Task.Delay(25, token);
+                }
+            }
+            await WaitForRelease();
+            using var malformed = NewMic(origin);
+            await malformed.ConnectAsync(endpoint, token);
+            Check(await ReadMic(malformed) == "ready", "malformed stream test connected");
+            await malformed.SendAsync(frame.AsMemory(0, 963), WebSocketMessageType.Binary, true, token);
+            Check((await ReadMic(malformed)).Contains("Invalid microphone stream"), "short PCM frame rejected");
+            await malformed.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", token);
+            await WaitForRelease();
+            using var stalled = NewMic(origin);
+            await stalled.ConnectAsync(endpoint, token);
+            Check(await ReadMic(stalled) == "ready", "idle stream test connected");
+            await WaitForRelease();
+            Check(!token.IsCancellationRequested, "idle sender disconnected");
+            using var revokedMic = NewMic(origin);
+            await revokedMic.ConnectAsync(endpoint, token);
+            Check(await ReadMic(revokedMic) == "ready", "new microphone connection after stop");
+            await secure.Send("revoke");
+            try {
+                await ReadMic(revokedMic);
+            } catch (WebSocketException) {
+                // Revocation may abort a pending read.
+            }
+            await WaitForRelease();
+            Check((await secure.Send("status")).MicSender == null, "revocation releases the microphone");
+            await secure.Stop();
             results.Add("No real capture, mouse/keyboard injection, audio changes or physical monitor commands were issued. GUI, iPhone, sign-in startup and forced launcher crash need manual trials.");
             return 0;
         } catch (Exception error) { results.Add("FAIL: " + error); return 1; }

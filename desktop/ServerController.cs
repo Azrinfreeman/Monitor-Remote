@@ -9,6 +9,12 @@ sealed class ServerController : IDisposable {
     string pipe = "", secret = "";
     public bool Running => process is { HasExited: false };
     public event Action? Exited;
+    public string RunId { get; private set; } = "";
+    public Stopwatch Uptime { get; } = new();
+    public string Stage { get; private set; } = "";
+    public void Record(string detail) {
+        AuditLog.Write($"server run={RunId} uptime={Uptime.Elapsed.TotalSeconds:F0}s {detail}");
+    }
     internal string PipeName => pipe;
     public string ServerPath => Path.Combine(AppContext.BaseDirectory, "server", "MonitorRemote.exe");
     public async Task<ManagementReply> Start(int port, Preferences? prefs = null) {
@@ -40,8 +46,23 @@ sealed class ServerController : IDisposable {
         try {
             job = new OwnedJob();
             process = Process.Start(info) ?? throw new IOException("Could not start server.");
+            RunId = Guid.NewGuid().ToString("N")[..12];
+            Uptime.Restart();
+            Record($"started pid={process.Id}");
+            var child = process;
+            child.Exited += (_, _) => {
+                try {
+                    if (child == process) {
+                        var code = child.ExitCode;
+                        Uptime.Stop();
+                        Record($"exit code={code}");
+                        Exited?.Invoke();
+                    }
+                } catch (InvalidOperationException) when (child != process) {
+                    // The launcher already released this process.
+                }
+            };
             process.EnableRaisingEvents = true;
-            process.Exited += (_, _) => Exited?.Invoke();
             job.Add(process);
             File.WriteAllText(releaseFile, "");
             _ = Drain(process.StandardOutput);
@@ -71,8 +92,11 @@ sealed class ServerController : IDisposable {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromSeconds(2));
         using var client = new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        Stage = "connect";
         await client.ConnectAsync(timeout.Token);
+        Stage = "write";
         await ManagementProtocol.Write(client, new ManagementRequest(1, secret, command), timeout.Token);
+        Stage = "read";
         var reply = await ManagementProtocol.Read<ManagementReply>(client, timeout.Token);
         if (reply.Version != 1) throw new IOException("Unsupported management response.");
         if (reply.Error != null) throw new ManagementCommandException(reply.Error);
@@ -80,6 +104,7 @@ sealed class ServerController : IDisposable {
     }
     public async Task Stop() {
         if (Running) {
+            Record("stop requested");
             try { await Send("shutdown"); } catch (Exception e) when (e is IOException or OperationCanceledException or TimeoutException) { }
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
             try { await process!.WaitForExitAsync(timeout.Token); }
@@ -89,7 +114,26 @@ sealed class ServerController : IDisposable {
     }
     public void Dispose() {
         job?.Dispose(); job = null;
-        process?.Dispose(); process = null;
+        var previous = process;
+        process = null;
+        previous?.Dispose();
         secret = ""; pipe = "";
+    }
+}
+
+sealed class ManagementRecovery {
+    long nextAttempt;
+    public int DelaySeconds { get; private set; }
+    public bool Active => DelaySeconds > 0;
+    public bool Due => Environment.TickCount64 >= nextAttempt;
+
+    public void Failed() {
+        DelaySeconds = Math.Clamp(DelaySeconds * 2, 1, 30);
+        nextAttempt = Environment.TickCount64 + DelaySeconds * 1000;
+    }
+
+    public void Reset() {
+        nextAttempt = 0;
+        DelaySeconds = 0;
     }
 }

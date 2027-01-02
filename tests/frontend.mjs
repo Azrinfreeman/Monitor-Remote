@@ -45,6 +45,35 @@ function setup(localEntries = {}) {
   };
 }
 
+// A restored page has no in-memory pairing flag until status responds.
+{
+  const app = setup();
+  app.fireTimers(12000);
+  await tick();
+  assert.equal(app.timers.size, 1);
+  app.fireTimers([...app.timers.values()][0].ms);
+  assert.equal(app.calls.at(-1).path, '/api/status');
+  app.calls.at(-1).reply({});
+  await tick();
+  app.fireTimers(12000);
+  await tick();
+  assert.equal(app.calls.at(-1).path, '/api/status');
+  app.calls.at(-1).reply({});
+  await tick();
+  assert.equal(app.elements.status.dataset.state, 'connected');
+  assert.match(app.elements.empty.textContent, /unavailable/);
+  app.elements.refresh.onclick();
+  await app.connect();
+  assert.equal(app.elements.empty.hidden, true);
+}
+for (const status of [401, 403]) {
+  const app = setup();
+  app.calls[0].reply({}, status);
+  await tick();
+  app.window.listeners.online();
+  assert.equal(app.calls.length, 1);
+  assert.equal(app.timers.size, 0);
+}
 // Latest intent wins: a stale response may update readback but never the edited slider.
 {
   const app = setup(); await app.connect(); const card = app.card;

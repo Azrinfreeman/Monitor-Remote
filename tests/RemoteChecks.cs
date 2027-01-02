@@ -18,6 +18,33 @@ if (args.FirstOrDefault() == "--blank-probe-host") {
     var probe = DisplayBlankService.ProbeWorkerOwnership(stop.Token, id => { Console.WriteLine(id); Console.Out.Flush(); });
     await Console.In.ReadLineAsync(); stop.Cancel(); await probe; return;
 }
+if (args.FirstOrDefault() == "--check-phone-route") {
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var route = new PhoneMicRoute();
+    await using (route) {
+        await route.Prepare(timeout.Token);
+        var frame = new byte[960];
+        for (var i = 0; i < 480; i++) {
+            var sample = (short)(300 * Math.Sin(i * Math.PI / 24));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(frame.AsSpan(i * 2), sample);
+        }
+        float peak = 0;
+        for (var i = 0; i < 60; i++) {
+            route.Verify(false);
+            route.Send(frame);
+            await Task.Delay(10, timeout.Token);
+            peak = Math.Max(peak, route.Level);
+        }
+        if (peak < 0.001f) {
+            throw new Exception("Input 2 received no signal.");
+        }
+    }
+    if (route.NeedsRecovery) {
+        throw new Exception("Check VBAN incoming row 8.");
+    }
+    Console.WriteLine("PASS: isolated VBAN Input 2 received test audio. B1 unchanged.");
+    return;
+}
 if (args.FirstOrDefault() == "--check-audio-interop") {
     Environment.SetEnvironmentVariable("MONITOR_DEMO", null);
     await Task.Run(async () => {

@@ -9,15 +9,25 @@ record PowerTaskView(string Id, string RequestId, string Action, string Mode, Da
 record ManagementReply(int Version, bool Running, string? Code = null, DateTimeOffset? Expires = null, string? Error = null,
     bool AllowViewing = false, bool AllowInput = false, bool AllowAudio = false, string? RemoteState = null, string? DisplayName = null,
     PendingPairing[]? Pending = null, SessionView[]? Sessions = null, bool AllowSound = false, bool SoundActive = false,
-    bool AllowPcPower = false, PowerTaskView? PowerTask = null, string? PowerError = null, bool DisplayBlanked = false, bool PersistentSessions = true);
+    bool AllowPcPower = false, PowerTaskView? PowerTask = null, string? PowerError = null, bool DisplayBlanked = false, bool PersistentSessions = true,
+    bool AllowMic = false, string? MicSender = null, bool MicRecovery = false);
 static class ManagementProtocol {
     public static async Task<T> Read<T>(Stream stream, CancellationToken token) {
         var bytes = new List<byte>();
-        var buffer = new byte[1];
-        while (bytes.Count < 4096) {
-            if (await stream.ReadAsync(buffer, token) == 0) throw new IOException("Management connection closed.");
-            if (buffer[0] == 10) return JsonSerializer.Deserialize<T>(bytes.ToArray()) ?? throw new IOException("Invalid management message.");
-            bytes.Add(buffer[0]);
+        // A status reply contains all paired devices. Keep inbound commands small.
+        var limit = typeof(T) == typeof(ManagementReply) ? 256 * 1024 : 4096;
+        var buffer = new byte[1024];
+        while (bytes.Count < limit) {
+            var count = await stream.ReadAsync(buffer, token);
+            if (count == 0) {
+                throw new IOException("Management connection closed.");
+            }
+            for (var i = 0; i < count && bytes.Count < limit; i++) {
+                if (buffer[i] == 10) {
+                    return JsonSerializer.Deserialize<T>(bytes.ToArray()) ?? throw new IOException("Invalid management message.");
+                }
+                bytes.Add(buffer[i]);
+            }
         }
         throw new IOException("Management message too large.");
     }

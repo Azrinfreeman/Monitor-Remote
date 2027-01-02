@@ -1,10 +1,44 @@
 # Persistent Phone Connection and Security Implementation Plan
 
-Status: **Implemented (in-memory persistent sessions by default, finite escape hatch, reconnect supervisor, and HTTPS enforcement for remote peers) on 2026-12-24.**
+Status: **Recovery implemented on 2027-01-02.** The launcher retries status checks while the server process lives. The phone retries transient first-load failures. The original incident trigger, native window behavior and overnight Safari operation remain unverified. See [validation results](VALIDATION.md).
 Authoritative plan path: `docs/PERSISTENT_CONNECTION_AND_SECURITY_PLAN.md`.
 Baseline inspected: current checkout on 2026-12-23.
 
-## Outcome
+## January follow-up for connections lost after several hours
+
+**Goal.** Keep the existing pairing when the server is still running. Recover from a delayed launcher check or an interrupted Safari reload without pressing Restart. Explain when a new pairing is actually required.
+
+### Evidence from the January 2 review
+
+- The user's screenshot shows the Windows launcher reporting a lost connection with Start disabled and Stop enabled. Those buttons indicate the launcher still sees a live process. During review the current server served the controller on loopback (HTTP 200) and rejected an unauthenticated status request (HTTP 401 as expected). This verifies the web listener at check time only. The launcher's private management pipe and the phone session are separate.
+- The blank QR, empty session list and disabled Off switches come from clearing the launcher UI. They do not prove that permissions were revoked or that remote access ended. Treat this as the primary issue. Safari reload recovery is a separate follow-up.
+- The Windows launcher started at 01:54:58 and its current server started at 13:10:00 local time. The audit log records persistent mode at 01:55:20, pairing at 01:55:43, permissions enabled again at 13:10:04–07 and pairing at 13:10:14. No matching application crash appeared in the Windows logs reviewed. The available records do not identify who or what started the later server.
+- [Launcher polling](../desktop/MainWindow.xaml.cs) runs every second while ready. [ServerController.Send](../desktop/ServerController.cs) times out after two seconds. A single failed poll calls `Clear()`, which sets `ready` to false. Polling stops even if the child process is alive. The launcher suggests restarting. This path does not itself restart the process.
+- [PairingState](../PairingState.cs) applies no time limit in persistent mode. A real server restart loses the in-memory session. The [pairing response](../Program.cs) also issues a browser session cookie without a persistent expiry in this mode. Losing that cookie is a separate possible cause of a new pairing prompt.
+- In the [frontend test harness](../tests/frontend.mjs), a simulated first status timeout left zero retry timers. The same happened when status succeeded and the first monitor request timed out. After a successful page load the same timeout scheduled one retry. A 401 correctly stopped retries. This reproduces a recovery gap in [app.js](../wwwroot/app.js). The original multi-hour incident remains unconfirmed.
+
+### Implementation and remaining checks
+
+Treat steps 1 and 2 as one launcher fix. Reproduce the screenshot in demo mode first. Separate failures in the pipe connection, reply read, decoding and UI update. The current catch block covers both retrieval and rendering. Check that the management listener in [LocalManagement](../LocalManagement.cs) is still accepting connections after a failed request. If the listener task exits unexpectedly, surface that failure and recover the listener without resetting the web host or pairing state.
+
+In [the launcher layout](../desktop/MainWindow.xaml), make the status readable at the screenshot's window width and scaling. Show “Reconnecting” with a separate explanation that phone access may still be active. Mark permissions and remote session state as unconfirmed. Hide stale pairing codes. Keep Stop server available during recovery, including backoff. Never show an unverified Off or Idle state.
+
+1. **Identify each disconnect.** Extend the existing audit log with server start, stop request and origin, exit code, uptime and a per-run identifier unrelated to credentials. Record the first failed management check, recovery and unexpected exit even while the launcher is busy. Distinguish a missing cookie, an invalid session and a network failure internally. Keep client authentication errors generic. Never log cookies, pairing codes, pipe secrets, raw requests or audio. Limit repeated errors.
+2. **Recover the launcher without restarting.** In `MainWindow` and `ServerController`, distinguish process exit from failed communication. While the owned process lives, show “Checking server connection”, disable commands that need current status and retry only the read-only status request. Keep one request in flight, back off to a maximum of 30 seconds and offer Retry now. On success, refresh state from the server. Cancel retries on explicit Stop, Restart or Exit. Ignore late replies from an older process. If repeated probes fail, show diagnostics and keep manual recovery available. Do not automatically kill or replace a live server.
+3. **Recover Safari after a reload.** Use the existing reconnect supervisor for unknown initial authorization as well as previously connected sessions. Retry transient failures with bounded backoff while visible. Stop on a confirmed 401, logout, explicit cancellation or a policy denial. Check authorization with `/api/status` independently of monitor enumeration. A monitor failure should offer a display retry while keeping other available controls usable. Coalesce foreground, online and page restoration events. Keep existing Wake-on-LAN behavior. Never replay input, audio changes or power requests, or restart microphone capture automatically.
+4. **Review actual exits separately.** If diagnostics show an unexpected exit, reproduce that failure and fix its cause before considering a bounded restart policy. Preserve explicit stops and revocations. Keep the existing in-memory authorization boundary for this change. Remembering a phone across a true restart or browser session loss would require a separate opt-in design, trusted HTTPS, protected credentials and durable revocation. Never restore microphone, input or power permissions automatically.
+
+### Verification and release
+
+- Reproduce the reported window state at the supplied 1444 x 1236 image size and at the minimum supported window width. Check for clipped status text, a false Off or Idle indication, a blank QR placeholder and an inaccessible Stop action. Verify the phone can still make a paired read-only request while only the management channel is delayed.
+- [Launcher checks](../desktop/LauncherChecks.cs) should exercise the same recovery logic used by the UI. Delay a status reply beyond two seconds, then drop several replies in demo mode. Verify one child PID, one paired session, unchanged permissions and automatic recovery. Test exit during polling, Stop during retry, a stale reply after Restart and a permanent pipe failure. Confirm each event has a distinct, sanitized diagnosis.
+- Extend `node tests/frontend.mjs` for the two reproduced first-load failures, 401, policy denial, duplicate resume events and cancellation. Verify one retry at a time and no repeated writes. Run `node tests/smoke.mjs`, `node tests/listen.mjs`, `node tests/phone-mic.mjs`, the .NET checks and packaged launcher `--check` before release.
+- Run a 24-hour trial with the real Windows launcher and iPhone Safari. Cross the 2-hour and 12-hour marks, then test screen lock, Wi-Fi interruption, Safari reload and PC sleep/wake. Compare the server run identifier and pairing before and after each event. With the same server and valid cookie, the phone should recover without a new code once reachable. Check that interrupted microphone capture stays off. Separately confirm an intentional server restart and explicit revocation require fresh pairing.
+- Record actual results in [validation](VALIDATION.md) and update the [operating instructions](../README.md) after implementation. Keep the December plan below as the original design record.
+
+## December 2026 baseline
+
+### Outcome
 
 The paired phone should remain authorized indefinitely until the user explicitly logs out, revokes that phone, renews the pairing code with revocation enabled, or the server's local authorization state is reset. The browser should automatically reconnect after temporary network loss, tab suspension, Wi-Fi changes, or PC wake without asking the user to pair again.
 

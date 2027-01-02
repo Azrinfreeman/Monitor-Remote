@@ -27,6 +27,8 @@ public sealed partial class MainWindow : Window {
     readonly DispatcherQueueTimer timer;
     readonly Tray tray;
     bool busy, exiting, ready, applyingPermissions, remoteActive, approving, soundActive, displayBlanked, shown;
+    readonly ManagementRecovery recovery = new();
+    CancellationTokenSource? poll;
     int activePort;
     DateTimeOffset? expires;
     string pairingCode = "", shownQr = "", shownSessions = "";
@@ -65,12 +67,35 @@ public sealed partial class MainWindow : Window {
         timer = DispatcherQueue.GetForCurrentThread().CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(1);
         timer.Tick += async (_, _) => await Tick();
+        RetryButton.Click += async (_, _) => await Tick(true);
 
         PortBox.Value = prefs.Port;
         AutoStartToggle.IsOn = prefs.AutoStart;
         PersistentSessionsToggle.IsOn = prefs.PersistentSessions;
         CertPathBox.Text = prefs.TlsCertificatePath ?? ""; CertPasswordBox.Password = prefs.TlsCertificatePassword ?? "";
         HostsBox.Text = prefs.AllowedHosts ?? ""; TlsPortBox.Value = prefs.TlsPort; PlainHttpToggle.IsOn = prefs.AllowPlainHttp;
+        CreateLanCert.Click += async (_, _) => {
+            if (server.Running || AddressBox.SelectedItem is not AddressChoice choice) {
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(CertPathBox.Text) || !string.IsNullOrWhiteSpace(HostsBox.Text)) {
+                LanCertInfo.Text = "Keep your existing HTTPS settings, or clear the certificate and host fields first.";
+                return;
+            }
+            await Execute(async () => {
+                var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MonitorRemote");
+                var certificate = await Task.Run(() => LanCertificate.Create(choice.Address, root));
+                CertPathBox.Text = prefs.TlsCertificatePath = certificate.Path;
+                CertPasswordBox.Password = certificate.Password;
+                prefs.TlsCertificatePassword = certificate.Password;
+                HostsBox.Text = prefs.AllowedHosts = choice.Address;
+                PlainHttpToggle.IsOn = prefs.AllowPlainHttp = false;
+                prefs.Save();
+                LanCertInfo.Text = $"HTTPS only for {choice.Address}. Transfer only the .cer to your iPhone. Verify SHA-256 {certificate.Fingerprint} before trusting it. Start the server and scan the new QR.";
+                var folder = Path.Combine(Path.GetDirectoryName(certificate.Path)!, "iPhone");
+                Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true });
+            });
+        };
         CertPathBox.LostFocus += (_, _) => { prefs.TlsCertificatePath = CertPathBox.Text.Trim(); Save(); UpdateUrl(); };
         CertPasswordBox.LostFocus += (_, _) => { prefs.TlsCertificatePassword = CertPasswordBox.Password; Save(); };
         HostsBox.LostFocus += (_, _) => { prefs.AllowedHosts = HostsBox.Text.Trim(); Save(); UpdateUrl(); };
@@ -90,7 +115,7 @@ public sealed partial class MainWindow : Window {
         RestartButton.Click += async (_, _) => await Execute(async () => { await Stop(); await Start(); });
         RenewButton.Click += async (_, _) => await Execute(async () => { Apply(await server.Send("renew")); Log("Pairing code renewed; paired phones remain connected."); });
         RevokeButton.Click += async (_, _) => await Execute(async () => { Apply(await server.Send("revoke")); Log("All phone sessions revoked and pairing code renewed."); });
-        foreach (var (toggle, command) in new[] { (ViewingToggle, "view"), (InputToggle, "input"), (AudioToggle, "audio"), (SoundToggle, "sound"), (PcPowerToggle, "pc-power") })
+        foreach (var (toggle, command) in new[] { (ViewingToggle, "view"), (InputToggle, "input"), (AudioToggle, "audio"), (SoundToggle, "sound"), (MicToggle, "mic"), (PcPowerToggle, "pc-power") })
             toggle.Toggled += async (_, _) => {
                 if (applyingPermissions) return;
                 await Execute(async () => Apply(await server.Send(command + (toggle.IsOn ? ":on" : ":off"))));
@@ -143,7 +168,7 @@ public sealed partial class MainWindow : Window {
             catch (Exception error) { updatingSignIn = true; SignInToggle.IsOn = !SignInToggle.IsOn; updatingSignIn = false; Log("Could not update sign-in setting: " + error.Message); }
         };
         server.Exited += () => DispatcherQueue.TryEnqueue(() => {
-            if (!busy && !exiting) { Clear(); SetStatus("Server exited — press Start to retry", Red); Log("Owned server exited."); UpdateControls(); }
+            if (!busy && !exiting && !server.Running) { Clear(); SetStatus("Server exited — press Start to retry", Red); Log("Owned server exited."); UpdateControls(); }
         });
         AppWindow.Closing += (_, e) => {
             if (exiting) return;
@@ -178,26 +203,97 @@ public sealed partial class MainWindow : Window {
         DiagnosticsBox.Text = string.Join("\r\n", lines);
         DiagnosticsBox.SelectionStart = DiagnosticsBox.Text.Length;
     }
-    async Task Tick() {
+    async Task Tick(bool force = false) {
         if (expires != null) ExpiryText.Text = expires > DateTimeOffset.UtcNow ? $"Expires in {Math.Ceiling((expires.Value - DateTimeOffset.UtcNow).TotalSeconds)} seconds" : "Expired — choose New pairing code";
-        if (!busy && ready && !exiting) {
-            busy = true;
-            try { Apply(await server.Send("status")); }
-            catch { Clear(); SetStatus("Connection to server lost — restart to recover", Red); Log("Management connection lost."); }
-            finally { busy = false; UpdateControls(); }
+        if (busy || exiting || poll != null || !server.Running || (!ready && !recovery.Active)) {
+            return;
+        }
+        UptimeText.Text = $"Server uptime {server.Uptime.Elapsed:d\\.hh\\:mm\\:ss}";
+        if (!force && !recovery.Due) {
+            return;
+        }
+        using var request = new CancellationTokenSource();
+        poll = request;
+        RetryButton.IsEnabled = false;
+        var rendering = false;
+        try {
+            var reply = await server.Send("status", request.Token);
+            if (request.IsCancellationRequested || !server.Running) {
+                return;
+            }
+            rendering = true;
+            Apply(reply);
+            if (recovery.Active) {
+                server.Record("management recovered");
+                Log("Connection restored.");
+                ResetRecovery();
+            }
+        } catch (Exception error) {
+            if (!request.IsCancellationRequested) {
+                ConnectionFailed(error, rendering ? "display" : server.Stage);
+            }
+        } finally {
+            if (poll == request) {
+                poll = null;
+                UpdateControls();
+            }
         }
     }
-    async Task Execute(Func<Task> action) {
-        if (busy || exiting) return;
-        busy = true; UpdateControls();
-        try { await action(); }
-        catch (ManagementCommandException error) {
+
+    void CancelPoll() {
+        poll?.Cancel();
+        poll = null;
+    }
+
+    void ResetRecovery() {
+        recovery.Reset();
+        RecoveryPanel.Visibility = Visibility.Collapsed;
+        ServerDetails.Visibility = Visibility.Visible;
+    }
+
+    void ConnectionFailed(Exception error, string stage) {
+        if (!server.Running) {
+            Clear();
+            SetStatus("Server stopped", Red);
             Log(error.Message);
-            try { Apply(await server.Send("status")); }
-            catch { Clear(); SetStatus("Connection to server lost — restart to recover", Red); }
+            return;
         }
-        catch (Exception error) { Clear(); SetStatus("Error — retry Start or Restart", Red); Log(error is OperationCanceledException ? "Server request timed out. Check the port and restart." : error.Message); }
-        finally { busy = false; UpdateControls(); }
+        if (!recovery.Active) {
+            var detail = $"Management {stage} failed ({error.GetType().Name})";
+            server.Record(detail);
+            Log(detail);
+        }
+        recovery.Failed();
+        ready = false;
+        expires = null;
+        pairingCode = "";
+        CodeText.Text = "";
+        UpdateUrl();
+        ServerDetails.Visibility = Visibility.Collapsed;
+        RecoveryPanel.Visibility = Visibility.Visible;
+        SetStatus("Reconnecting", Orange);
+        RemoteStatus.Text = $"Access unconfirmed. Retry interval {recovery.DelaySeconds} s.";
+        tray.SetTip("Monitor Remote - reconnecting, access unconfirmed");
+    }
+
+    async Task Execute(Func<Task> action) {
+        if (busy || exiting) {
+            return;
+        }
+        CancelPoll();
+        busy = true;
+        UpdateControls();
+        try {
+            await action();
+        } catch (Exception error) {
+            if (error is ManagementCommandException) {
+                Log(error.Message);
+            }
+            ConnectionFailed(error, "action");
+        } finally {
+            busy = false;
+            UpdateControls();
+        }
     }
     async Task Start() {
         if (!string.IsNullOrWhiteSpace(prefs.TlsCertificatePath) && !File.Exists(prefs.TlsCertificatePath)) throw new FileNotFoundException("The HTTPS certificate file was not found. Check Advanced settings.");
@@ -217,6 +313,7 @@ public sealed partial class MainWindow : Window {
     }
     async Task ExitApp() {
         if (busy || exiting) return;
+        CancelPoll();
         exiting = true; timer.Stop(); UpdateControls();
         try { await server.Stop(); }
         finally { tray.Dispose(); Close(); Application.Current.Exit(); }
@@ -228,7 +325,7 @@ public sealed partial class MainWindow : Window {
         CodeText.Text = pairingCode.Length == 6 ? pairingCode[..3] + " " + pairingCode[3..] : "—";
         expires = reply.Expires;
         applyingPermissions = true;
-        ViewingToggle.IsOn = reply.AllowViewing; InputToggle.IsOn = reply.AllowInput; AudioToggle.IsOn = reply.AllowAudio; SoundToggle.IsOn = reply.AllowSound; PcPowerToggle.IsOn = reply.AllowPcPower;
+        ViewingToggle.IsOn = reply.AllowViewing; InputToggle.IsOn = reply.AllowInput; AudioToggle.IsOn = reply.AllowAudio; MicToggle.IsOn = reply.AllowMic; SoundToggle.IsOn = reply.AllowSound; PcPowerToggle.IsOn = reply.AllowPcPower;
         PersistentSessionsToggle.IsOn = reply.PersistentSessions;
         applyingPermissions = false;
         UpdateSessionPolicyText(reply.PersistentSessions);
@@ -239,13 +336,20 @@ public sealed partial class MainWindow : Window {
         if (powerTask is { State: "pending" } warning && warning.DueAtUtc - DateTimeOffset.UtcNow <= TimeSpan.FromSeconds(10) && warnedPowerTask != warning.Id) {
             warnedPowerTask = warning.Id; tray.Balloon("PC power task due", $"{warning.Action} is due shortly. Open Monitor Remote to cancel.");
         }
+        MicHint.Text = "Requires HTTPS, Banana at 48 kHz, empty Input 2 and unused VBAN row 8. Any paired phone can replace the desk mic while allowed.";
+        if (reply.MicRecovery) {
+            MicHint.Text = "Check Banana after interruption. Turn off B1 on Input 2, disable the phone row 8 and restore Input 1 B1 when ready.";
+        }
+        if (reply.MicSender != null) {
+            MicHint.Text = "Phone mic from " + reply.MicSender + " to Input 2 / B1. Turn off to disconnect.";
+        }
         soundActive = reply.SoundActive;
         displayBlanked = reply.DisplayBlanked;
-        remoteActive = reply.RemoteState is "Remote control active" or "Screen sharing active" || soundActive;
-        var session = (reply.RemoteState ?? "Idle") + (reply.DisplayName == null ? "" : " · " + reply.DisplayName) + (soundActive ? " · Streaming PC sound" : "") + (displayBlanked ? " · Displays blanked" : "");
+        remoteActive = reply.RemoteState is "Remote control active" or "Screen sharing active" || soundActive || reply.MicSender != null;
+        var session = (reply.MicSender == null ? "" : "Phone mic → B1 · ") + (reply.RemoteState ?? "Idle") + (reply.DisplayName == null ? "" : " · " + reply.DisplayName) + (soundActive ? " · Streaming PC sound" : "") + (displayBlanked ? " · Displays blanked" : "");
         SessionText.Text = session; RemoteStatus.Text = session == "Idle" ? "Remote viewing idle" : session;
         UnblankButton.Visibility = displayBlanked ? Visibility.Visible : Visibility.Collapsed;
-        var trayText = "Monitor Remote · " + (reply.RemoteState ?? "Idle") + (soundActive ? " · sound" : "") + (displayBlanked ? " · blanked" : "");
+        var trayText = (reply.MicSender == null ? "Monitor Remote · " : "Phone mic → B1 · ") + (reply.RemoteState ?? "Idle") + (soundActive ? " · sound" : "") + (displayBlanked ? " · blanked" : "");
         tray.SetTip(trayText);
         UpdateUrl(); UpdateSessions(reply.Sessions ?? []);
         if (reply.Pending is { Length: > 0 } && !approving) { approving = true; _ = Approve(reply.Pending[0]); }
@@ -271,8 +375,11 @@ public sealed partial class MainWindow : Window {
         finally { approving = false; }
     }
     void Clear() {
+        CancelPoll();
+        ResetRecovery();
+        UptimeText.Text = "";
         ready = false; expires = null; pairingCode = ""; shownQr = ""; shownSessions = ""; SessionsList.ItemsSource = null; NoSessionsText.Visibility = Visibility.Visible; CodeText.Text = "—"; ExpiryText.Text = ""; UrlBox.Text = ""; QrImage.Opacity = 0; QrImage.Source = null;
-        applyingPermissions = true; ViewingToggle.IsOn = InputToggle.IsOn = AudioToggle.IsOn = SoundToggle.IsOn = PcPowerToggle.IsOn = false; PersistentSessionsToggle.IsOn = prefs.PersistentSessions; applyingPermissions = false;
+        applyingPermissions = true; ViewingToggle.IsOn = InputToggle.IsOn = AudioToggle.IsOn = SoundToggle.IsOn = MicToggle.IsOn = PcPowerToggle.IsOn = false; PersistentSessionsToggle.IsOn = prefs.PersistentSessions; applyingPermissions = false;
         UpdateSessionPolicyText(prefs.PersistentSessions);
         powerTask = null; PowerTaskText.Text = "Power task status unavailable while server is stopped."; ResumePowerButton.Visibility = Visibility.Collapsed;
         remoteActive = false; soundActive = false; displayBlanked = false; UnblankButton.Visibility = Visibility.Collapsed; SessionText.Text = "Idle"; RemoteStatus.Text = "Remote viewing idle"; tray.SetTip("Monitor Remote");
@@ -307,11 +414,15 @@ public sealed partial class MainWindow : Window {
     }
     void UpdateControls() {
         var idle = !busy && !exiting;
+        RetryButton.IsEnabled = idle && poll == null && recovery.Active;
+        PersistentSessionsToggle.IsEnabled = idle && !recovery.Active;
         StartButton.IsEnabled = idle && !server.Running;
         StopButton.IsEnabled = idle && server.Running;
         RestartButton.IsEnabled = idle;
         RenewButton.IsEnabled = RevokeButton.IsEnabled = idle && ready;
         CopyButton.IsEnabled = ready && UrlBox.Text.Length > 0; OpenButton.IsEnabled = ready;
+        MicToggle.IsEnabled = ready && idle && UrlBox.Text.StartsWith("https://");
+        CreateLanCert.IsEnabled = idle && !server.Running && AddressBox.SelectedItem != null;
         ViewingToggle.IsEnabled = AudioToggle.IsEnabled = SoundToggle.IsEnabled = PcPowerToggle.IsEnabled = ready && idle;
         CancelPowerButton.IsEnabled = ready && idle && powerTask?.State is "pending" or "paused";
         ResumePowerButton.IsEnabled = ready && idle && PcPowerToggle.IsOn && powerTask?.State == "paused";

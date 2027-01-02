@@ -1,5 +1,25 @@
 # Validation results â€” 2026-10-01
 
+## iPhone Safari field test (2027-01-02)
+
+The user confirmed that the microphone and existing controls worked after installing the LAN certificate and pairing in Safari. The local audit recorded a microphone session starting and stopping. This confirms basic operation on one setup. It does not measure latency or establish recovery after a dropped connection.
+
+## Connection recovery (2027-01-02)
+
+The Windows x64 package built with zero warnings and errors. All 65 launcher checks passed in demo mode. A test held the management pipe open beyond the two-second client timeout. A paired HTTP read succeeded during the block. A new status request after release returned the original session from the same server run. Separate tests verified the 30-second backoff cap and an 8 KiB status field.
+
+The 120 PC power and 103 remote/audio checks passed, including simulated persistent session age. The smoke, frontend, features, power, design, listening and phone microphone Node suites passed. The frontend simulation exercised a first-request timeout, failed monitor enumeration with a healthy server and rejected authorization.
+
+The packaged checks exercise the controller and retry policy outside the WinUI window. They do not establish what caused the original management failure. Window layout, automatic timer recovery during a live interruption, Stop during a pending probe and the 24-hour iPhone test in the [recovery plan](PERSISTENT_CONNECTION_AND_SECURITY_PLAN.md) still need verification.
+
+## Phone microphone on B1 (2026-12-31)
+
+The Windows x64 release built with zero warnings and errors. All 60 packaged launcher checks passed, including HTTPS pairing, denied origins, a second sender, invalid PCM length, idle timeout, explicit restore and revocation. The 120 power and 103 remote/audio checks passed. The smoke, frontend, features, power, design, listening and phone microphone Node suites passed.
+
+Headless Edge at 390 by 844 with a simulated microphone reached live, mute and restore over HTTPS against the demo server. An isolated tone reached Input 2 on the real Banana mixer with sends off. The route check restored the temporary row. No test switched the live B1 microphone.
+
+The subsequent January field test confirmed basic Safari operation. Simultaneous listening, latency, interruption handling and detailed B1 restoration checks still need [device acceptance](PHONE_MICROPHONE_PLAN.md#verification).
+
 ## Windows audio device conflict (2026-12-29)
 
 The device-first test reproduced the NAudio `InvalidCastException` before the fix. Both request orders passed after the audio worker retained NAudio’s typed enumerator for the lifetime of the volume catalog.

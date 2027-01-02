@@ -1,7 +1,7 @@
 # Monitor Remote
 ## A developer's step-by-step build guide
 
-Prepared 1 October 2026; updated 3 October 2026 for remote desktop and audio.
+For the iPhone microphone, see the [B1 setup and recovery instructions](../README.md#use-an-iphone-as-your-b1-microphone) and [routing and test notes](PHONE_MICROPHONE_PLAN.md).
 
 Updated 3 November 2026: PC power now supports shutdown/restart/sleep, countdowns and one-time date/time scheduling. Start with [the PC power tutorial](tutorial/pc-power.md) for current source paths, configuration, customization and safe verification. The current desktop launcher is WinUI 3; the original Windows Forms reconstruction steps below are historical. Child-job ownership now lives in `Infrastructure/OwnedJob.cs` and is shared with the launcher.
 

@@ -1,12 +1,20 @@
 # Monitor Remote
 
-**Control your Windows PC and listen to its audio from Safari on your iPhone.**
+**Control your Windows PC, listen to PC audio and use your iPhone as a microphone from Safari.**
 
 Pair your phone by scanning a QR code in the Windows launcher. View a display, use your phone as a touchpad or keyboard, stream PC sound, and adjust individual app volumes. You can also dim or wake monitors, schedule sleep or shutdown, and set up Wake-on-LAN for a compatible PC. The controller runs in your browser without a native phone app or cloud service.
 
 **Platform:** Windows · **Backend:** C# / .NET 10 / ASP.NET Core · **Desktop:** WinUI 3 · **Phone interface:** HTML, CSS, JavaScript and WebSockets
 
 This project targets a reachable, trusted home LAN. By default HTTP/WebSocket traffic is unencrypted; turn on HTTPS (see Encryption and remote access) before using it away from home. Windows unlocking from the phone is not included; waking a sleeping PC uses Wake-on-LAN via a phone Shortcut/WoL app (see Wake from sleep).
+
+## Release notes for the next Windows build
+
+These changes are available in the source build. The published v1.1.0 installer predates them.
+
+- **iPhone microphone.** Use Safari to temporarily replace your desk mic on Voicemeeter Banana B1. Check the live level, adjust gain, mute or switch back without changing your calling app's input. [Set up your microphone](#use-an-iphone-as-your-b1-microphone).
+- **Local HTTPS setup.** Generate a certificate for your PC's LAN address in the launcher. Install only the public certificate on your iPhone. Reserving the PC's address in your router avoids repeating setup after an address change.
+- **Connection recovery.** The launcher retries a lost status connection while the server remains running. The phone retries temporary failures during page load. A failed display scan no longer takes other controls offline when the server still responds. [Recover a lost connection](#recover-a-lost-connection).
 
 ## What it does
 
@@ -15,6 +23,7 @@ This project targets a reachable, trusted home LAN. By default HTTP/WebSocket tr
 | Screen viewing | Live JPEG frames from one selected display, viewing quality choices, zoom and fit |
 | Mouse and keyboard | Touchpad or direct-touch input, drag/scroll/click controls, on-screen keys and committed Unicode text |
 | Audio | Live PC sound on one phone, optional speaker muting, per-app volume, playback and microphone controls, and bulk actions for playback devices |
+| Phone microphone | One paired sender over HTTPS, a level meter, gain, mute and temporary B1 routing through Voicemeeter Banana on Windows x64 |
 | Displays | DDC/CI brightness where supported, off/wake/re-detect, and Blank screen (keep monitor awake) mode with crash-safe dim/restore |
 | PC power | Shutdown, restart and sleep now, after a timer, or at a specific PC date/time; cancellation, local permission and Wake-on-LAN readiness profile |
 | Local control | Six-digit QR-assisted pairing, automatic reconnection, optional session time limits, separate permissions and per-phone revocation |
@@ -32,7 +41,7 @@ Existing browser demo capture from the 3 October 2026 validation. The displayed 
 
 ```mermaid
 flowchart LR
-    Phone["iPhone Safari"] <-->|"LAN HTTP + WebSockets"| Server["ASP.NET Core server"]
+    Phone["iPhone Safari"] <-->|"LAN HTTP(S) + WebSockets"| Server["ASP.NET Core server"]
     Launcher["Windows Forms launcher + tray"] <-->|"Authenticated local named pipe"| Server
     Server --> Sessions["Pairing + remote session ownership"]
     Server <-->|"Local pipe"| Capture["Persistent capture worker"]
@@ -78,6 +87,8 @@ Enable the features you want in the PC app:
 - **Allow screen viewing:** the phone's Desktop tab can list and view a selected display.
 - **Allow mouse and keyboard control:** permits touch and typing after screen viewing is enabled. The phone separately selects Enable control.
 - **Allow audio volume control:** enables Audio, independently of screen sharing.
+- **Allow PC sound streaming** sends Windows playback to the phone.
+- **Phone microphone** lets a paired phone replace the desk mic on B1. This requires HTTPS and separate microphone consent in Safari.
 - **PC shutdown, restart and sleep:** enables the phone's PC power tab. It starts off after each server restart.
 
 These permissions start disabled after each server start/restart. The PC app shows sharing/control status. Stop remote session in the window or tray ends sharing and releases its held inputs. Removing a permission takes effect during existing connections.
@@ -105,6 +116,18 @@ Audio shows **PC volume** for the default playback endpoint, plus individual car
 **Apply to all**, **Mute all** and **Unmute all** target the currently listed active playback endpoints. Different output levels show Mixed; each operation reports individual success/failure. Microphones retain their settings. Change microphone/input level and mute on their own cards where Windows supports them. This controls endpoint master volume, including application sound sent to that endpoint; it does not provide a per-application mixer or channel-by-channel controls.
 
 Windows/hardware volume changes refresh while Audio is visible. Refresh after device/default changes or an uncertain operation. Writes are tied to endpoint IDs and the current catalog; a default change cannot silently redirect a PC-volume write. Queued changes are discarded on failure/disconnection and never replayed on reconnect.
+
+### Use an iPhone as your B1 microphone
+
+Keep **Voicemeeter Out B1** selected in the calling app. Mute the call during setup. Start Voicemeeter Banana on Windows x64 at 48 kHz with VBAN enabled. Input 1 must have your unmuted desk mic on B1. Leave Input 2 empty, unmuted and disconnected from every bus. Incoming VBAN row 8 must be unused with its default settings. Use a normal B1 bus with no outgoing B1 VBAN stream.
+
+1. If you already have trusted HTTPS, skip to step 3. Otherwise stop the server, select the PC's Wi-Fi or Ethernet address, then open **Advanced** and choose **Set up iPhone HTTPS for this LAN address**. This disables HTTP. Keep the PC's address stable.
+2. Transfer only the public `.cer` from the folder that opens. Keep `server.pfx` and its password on the PC. Open the certificate on the iPhone and verify its SHA-256 fingerprint against the launcher before trusting it. Install the matching profile in Settings. Under **General > About > Certificate Trust Settings**, enable full trust only for that Monitor Remote LAN certificate. Remove the profile when no longer needed. Generate a new certificate if the address changes or after a year.
+3. Start the server, scan the new HTTPS QR code in Safari and pair again. Stop if Safari shows a certificate warning. Turn on **Phone microphone** in the PC launcher. Any paired phone can use this permission, one at a time. It starts off at each server launch.
+4. Open **Audio > Use phone as mic**, grant microphone access and speak within 15 seconds. The desk mic stays on B1 until Banana detects the phone on Input 2. Wait for the live message and check the call's input meter. Keep Safari visible. Use headphones if also listening to PC sound.
+5. **Mute phone** keeps the desk mic off B1. **Stop and restore desk mic** switches back when the route is safe. Confirm the desk mic works, then disable **Phone microphone** on the PC.
+
+**Recovery after interruption.** Locking the phone, losing Wi-Fi, revoking permission or closing Safari can leave the desk mic off B1. The app avoids reopening it without a Stop request. Mute the call, check Input 2 B1 is off and disable the temporary `MR` stream in row 8 if still present. Reset only that temporary row to disabled, `Stream8`, blank IP, In #1 and port 6980. Restore Input 1 B1 when ready. The launcher warning clears after a successful switch and restore.
 
 ### Applications and PC sound streaming
 
@@ -186,6 +209,12 @@ Phones outside the home network (any address that is not loopback or private IPv
 
 When the PC is locked, the Desktop tab says so. Wake the display from the Displays tab and unlock at the PC; entering a password from the phone is not supported (see `docs/UNLOCK_SPIKE.md`).
 
+## Recover a lost connection
+
+If the Windows launcher says **Reconnecting**, leave the server running. The launcher checks again automatically, waiting up to 30 seconds between checks. **Retry connection** asks for status immediately. Phone access may still be active while the launcher cannot confirm it. Use **Stop** to disconnect all phones. **Restart** discards existing pairings and resets permissions.
+
+Under **Advanced**, check server uptime and diagnostics. The local audit log records server runs, exits and management recovery. On the phone, a temporary network failure retries while the page is visible. If only display readings fail, use **Refresh readings**. A rejected session still requires pairing again.
+
 ## Checks and real-device acceptance
 
 ```powershell
@@ -193,6 +222,7 @@ dotnet build tests/MonitorRemote.Checks.csproj
 node tests/smoke.mjs
 node tests/frontend.mjs
 node tests/features.mjs
+node tests/phone-mic.mjs
 node tests/power.mjs
 node tests/design-checks.mjs
 dotnet tests/bin/Debug/net10.0/MonitorRemote.Checks.dll
@@ -200,9 +230,9 @@ dotnet tests/bin/Debug/net10.0/MonitorRemote.Checks.dll
 
 Automated remote/audio checks use synthetic frames, input and devices. They do not capture the real desktop, inject real mouse/keyboard input or change real audio. `--read-audio` on the checks executable separately enumerates actual Windows audio devices read only. The packaged launcher `--check` uses demo mode; set `MONITOR_CHECK_REPORT` to a report path before running it.
 
-The [PC power validation record](docs/VALIDATION.md#pc-power-implementation--2026-11-03) reports 94 power checks, 79 remote/audio checks and 29 packaged launcher checks passing on 3 November 2026, alongside JavaScript checks and simulated Edge browser acceptance. Physical Windows power transitions, iPhone Safari and native-window visual acceptance remain unverified.
+The [PC power validation record](docs/VALIDATION.md#pc-power-implementation--2026-11-03) reports 94 power checks, 79 remote/audio checks and 29 packaged launcher checks passing on 3 November 2026, alongside JavaScript checks and simulated Edge browser acceptance. See the [January validation record](docs/VALIDATION.md) for the latest checks.
 
-Test actual iPhone Safari gestures, portrait/landscape, native keyboard resizing, Wi-Fi loss, lock/UAC, display/DPI changes, real typing and speaker/microphone readback on your setup. ARM64, real Safari/native-hardware acceptance and measured latency remain unverified.
+Test actual iPhone Safari gestures, portrait/landscape, native keyboard resizing, Wi-Fi loss, lock/UAC, display/DPI changes, real typing and speaker/microphone readback on your setup. The user confirmed microphone operation in iPhone Safari. ARM64, measured latency and overnight connection stability remain unverified.
 
 ## Source map and further reading
 

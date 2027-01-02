@@ -126,7 +126,14 @@ body[data-expanded=true] .viewer-bar { position: absolute; left: 8px; right: 8px
 .app-avatar { width: 32px; height: 32px; border-radius: 9px; background: var(--fill); color: var(--label); display: grid; place-items: center; font-weight: 600; font-size: .9375rem; flex: none; }
 
 /* Listen */
-#listen { display: grid; gap: 12px; }
+/* Keep the Audio pane's system type, surface and 12px control spacing. */
+#phone-mic, #listen, #mic-controls { display: grid; gap: 12px; }
+#mic-controls[hidden] { display: none; }
+#mic-level { width: 100%; height: 14px; }
+#mic-controls label { display: flex; justify-content: space-between; }
+#mic-toggle, #mic-mute { min-height: 48px; }
+#mic-note { margin: 0; color: var(--label-2); }
+#mic-percent { font-variant-numeric: tabular-nums; }
 .listen-actions { display: grid; gap: 8px; }
 #listen-toggle { min-height: 50px; font-size: 1.0625rem; }
 #listen-stop-reconnect { min-height: 44px; }

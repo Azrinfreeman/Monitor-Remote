@@ -3,6 +3,7 @@ const cards = new Map();
 let epoch = 0, paired = false, loading = false, pairing = false, powerBusy = false, loggingOut = false;
 let connection = 'connecting', resumePending = false, displayBlanked = false;
 let wakeTimer = null, wakeDeadline = 0, sendAwakeAfterReconnect = false;
+let checkingSession = true;
 let reconnectTimer = null, reconnectAttempt = 0, reconnectSuppressed = false;
 const reconnectBaseMs = 2000, reconnectMaxMs = 30000;
 const activeRequests = new Set();
@@ -93,10 +94,10 @@ function stopReconnectSupervisor() {
 function computeReconnectDelay(attempt) {
   const raw = Math.min(reconnectMaxMs, reconnectBaseMs * Math.pow(2, Math.max(0, attempt)));
   const factor = typeof Math.random === 'function' ? 0.85 + Math.random() * 0.3 : 1;
-  return Math.round(raw * factor);
+  return Math.min(reconnectMaxMs, Math.round(raw * factor));
 }
 function scheduleReconnect() {
-  if (!paired || reconnectSuppressed || wakeDeadline > Date.now() || document.hidden || connection !== 'offline') {
+  if ((!paired && !checkingSession) || reconnectSuppressed || wakeDeadline > Date.now() || document.hidden || connection !== 'offline') {
     return;
   }
   if (reconnectTimer) return;
@@ -106,7 +107,7 @@ function scheduleReconnect() {
   if (stopBtn) stopBtn.hidden = false;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    if (paired && !reconnectSuppressed && wakeDeadline <= Date.now() && !document.hidden && connection === 'offline' && !loading && !pairing && !loggingOut) {
+    if ((paired || checkingSession) && !reconnectSuppressed && wakeDeadline <= Date.now() && !document.hidden && connection === 'offline' && !loading && !pairing && !loggingOut) {
       load();
     }
   }, delay);
@@ -138,6 +139,7 @@ function stopCards() {
   }
 }
 function invalidateSession(text) {
+  checkingSession = false;
   epoch++; paired = false; resumePending = false; stopCards();
   if (powerBusy) $('power-status').textContent = 'Connection changed. Visible display state is unconfirmed.';
   for (const controller of activeRequests) controller.abort();
@@ -162,7 +164,7 @@ function updateControls() {
   $('retry-connection').disabled = loading || pairing || loggingOut;
   const stopReconnectBtn = $('stop-reconnect');
   if (stopReconnectBtn) {
-    stopReconnectBtn.hidden = !paired || connection !== 'offline' || reconnectSuppressed || !reconnectTimer;
+    stopReconnectBtn.hidden = (!paired && !checkingSession) || connection !== 'offline' || reconnectSuppressed || !reconnectTimer;
   }
   for (const card of cards.values()) {
     const disabled = unavailable || loading || powerBusy || !card.supported;
@@ -182,7 +184,7 @@ async function api(path, data) {
     });
     if (requestEpoch !== epoch) throw Error('Session changed. Connect again.');
     if (response.status === 401) {
-      const text = path === 'pair' ? 'Code incorrect or expired. Check the PC console; restart the app for a new code.' : 'Enter the pairing code from your PC to connect again.';
+      const text = path === 'pair' ? 'Code incorrect or expired. Choose New pairing code on the PC.' : 'Enter the pairing code from your PC to connect again.';
       invalidateSession(text); const error = Error(text); error.status = 401; throw error;
     }
     if (!response.ok) {
@@ -194,7 +196,7 @@ async function api(path, data) {
     if (requestEpoch !== epoch) throw Error('Session changed. Connect again.');
     return result;
   } catch (error) {
-    if (requestEpoch === epoch && (error.name === 'AbortError' || error instanceof TypeError)) {
+    if (path !== 'monitors' && requestEpoch === epoch && (error.name === 'AbortError' || error instanceof TypeError)) {
       stopCards();
       setConnection('offline', 'PC unreachable. Check Wi-Fi and that the app is running, then reconnect.');
       throw Error('No response from the PC. The request may have reached it; reconnect to check before retrying.');
@@ -301,9 +303,36 @@ async function load() {
   const requestEpoch = epoch;
   setConnection(paired ? 'reconnecting' : 'connecting', paired ? 'Reconnecting to your PC…' : 'Checking connection…');
   try {
-    const health = await api('status'), monitors = await api('monitors');
-    if (requestEpoch !== epoch) return;
-    reconcile(monitors); paired = true; $('pair').hidden = true; $('controls').hidden = false;
+    let health = await api('status');
+    if (requestEpoch !== epoch) {
+      return;
+    }
+    checkingSession = false;
+    paired = true;
+    $('pair').hidden = true;
+    $('controls').hidden = false;
+    try {
+      const monitors = await api('monitors');
+      if (requestEpoch !== epoch) {
+        return;
+      }
+      reconcile(monitors);
+      $('empty').textContent = 'No monitors detected. Check cables and refresh readings.';
+    } catch (error) {
+      if (requestEpoch !== epoch) {
+        return;
+      }
+      if (error.status === 403) {
+        throw error;
+      }
+      // Confirm the session separately before treating this as a display-only failure.
+      health = await api('status');
+      if (requestEpoch !== epoch) {
+        return;
+      }
+      reconcile([]);
+      $('empty').textContent = 'Display readings unavailable. Choose Refresh readings to try again.';
+    }
     const wasBlanked = displayBlanked;
     displayBlanked = !!health.displayBlanked;
     if (displayBlanked) {
@@ -324,7 +353,13 @@ async function load() {
       api('pc-power/awake', {}).catch(() => {});
     }
   } catch (error) {
-    if (requestEpoch === epoch && connection !== 'offline') setConnection('offline', error.message + ' Reconnect to try again.');
+    if (requestEpoch === epoch && error.status === 403) {
+      reconnectSuppressed = true;
+      stopReconnectSupervisor();
+      setConnection('offline', 'Access denied. Check the PC address and HTTPS settings.');
+    } else if (requestEpoch === epoch && connection !== 'offline') {
+      setConnection('offline', error.message + ' Reconnect to try again.');
+    }
   } finally { loading = false; idle(); }
 }
 $('pair').onsubmit = async event => {
@@ -346,7 +381,11 @@ $('pair').onsubmit = async event => {
   }
   catch (error) { report(error); }
   finally { pairing = false; updateControls(); }
-  if (success) await load();
+  if (success) {
+    checkingSession = true;
+    reconnectSuppressed = false;
+    await load();
+  }
 };
 $('refresh').onclick = () => { if (!$('refresh').disabled) load(); };
 $('retry-connection').onclick = () => {
@@ -438,7 +477,9 @@ if (sleepWaitCancelBtn) {
   };
 }
 function resume() {
-  if (document.hidden) return;
+  if (document.hidden || reconnectSuppressed || (!paired && !checkingSession)) {
+    return;
+  }
   stopReconnectSupervisor();
   resumePending = false; load();
 }

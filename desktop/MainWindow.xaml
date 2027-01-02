@@ -31,15 +31,19 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel Spacing="4">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
                             <Border x:Name="StatusDot" Width="12" Height="12" CornerRadius="6" VerticalAlignment="Center">
                                 <Border.BackgroundTransition>
                                     <BrushTransition Duration="0:0:0.3" />
                                 </Border.BackgroundTransition>
                             </Border>
-                            <TextBlock x:Name="StatusText" Text="Stopped" Style="{StaticResource TitleTextBlockStyle}" AutomationProperties.LiveSetting="Polite" />
-                        </StackPanel>
-                        <TextBlock x:Name="RemoteStatus" Text="Remote viewing idle" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Grid.Column="1" TextWrapping="Wrap" x:Name="StatusText" Text="Stopped" Style="{StaticResource TitleTextBlockStyle}" AutomationProperties.LiveSetting="Polite" />
+                        </Grid>
+                        <TextBlock TextWrapping="Wrap" x:Name="RemoteStatus" Text="Remote viewing idle" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                         <Button x:Name="StartButton" Content="Start" Style="{StaticResource AccentButtonStyle}" MinWidth="88" />
@@ -48,7 +52,11 @@
                     </StackPanel>
                 </Grid>
 
-                <Grid ColumnSpacing="16" RowSpacing="16">
+                <StackPanel x:Name="RecoveryPanel" Visibility="Collapsed" Spacing="8">
+                    <TextBlock Text="Phone access may still be active. Stop the server to disconnect all phones." TextWrapping="Wrap" />
+                    <Button x:Name="RetryButton" Content="Retry connection" />
+                </StackPanel>
+                <Grid x:Name="ServerDetails" ColumnSpacing="16" RowSpacing="16">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" MinWidth="300" />
                         <ColumnDefinition Width="*" MinWidth="300" />
@@ -95,6 +103,8 @@
                                 <ToggleSwitch x:Name="AudioToggle" Header="Audio volume control" OnContent="Allowed" OffContent="Off" />
                                 <ToggleSwitch x:Name="SoundToggle" Header="PC sound streaming" OnContent="Allowed" OffContent="Off" />
                                 <TextBlock Text="Sound streaming sends everything the PC plays, including notifications." Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" FontSize="12" />
+                                <ToggleSwitch x:Name="MicToggle" Header="Phone microphone (replace Input 1 on B1)" OnContent="Allowed" OffContent="Off" />
+                                <TextBlock x:Name="MicHint" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="PcPowerToggle" Header="PC shutdown, restart and sleep" OnContent="Allowed" OffContent="Off" AutomationProperties.Name="Allow PC shutdown, restart and sleep" AutomationProperties.AutomationId="PcPowerPermission" />
                             </StackPanel>
                         </Border>
@@ -164,6 +174,9 @@
                             <TextBox x:Name="CertPathBox" Header="Certificate file (.pfx)" PlaceholderText="Leave empty to use plain HTTP only" />
                             <Button x:Name="BrowseCertButton" Grid.Column="1" Content="Browse" VerticalAlignment="Bottom" />
                         </Grid>
+                        <TextBlock Text="Stop the server first. Setup turns off HTTP and creates a certificate for the selected IP. Install and trust only the public .cer on your iPhone." TextWrapping="Wrap" />
+                        <Button x:Name="CreateLanCert" Content="Set up iPhone HTTPS for this LAN address" />
+                        <TextBlock x:Name="LanCertInfo" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                         <PasswordBox x:Name="CertPasswordBox" Header="Certificate password" />
                         <TextBox x:Name="HostsBox" Header="Allowed hostnames (comma separated)" PlaceholderText="pc-name.tailnet.ts.net" />
                         <NumberBox x:Name="TlsPortBox" Header="HTTPS port" Minimum="1" Maximum="65535" SpinButtonPlacementMode="Compact" Width="200" HorizontalAlignment="Left" />
@@ -180,6 +193,7 @@
                             <Button x:Name="CopyWolProfileButton" Content="Copy Wake Profile" />
                             <Button x:Name="CopyWolCommandButton" Content="Copy WoL command" />
                         </StackPanel>
+                        <TextBlock x:Name="UptimeText" TextWrapping="Wrap" />
                         <TextBox x:Name="DiagnosticsBox" Header="Diagnostics" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" Height="120" FontFamily="Consolas" ScrollViewer.VerticalScrollBarVisibility="Auto" />
                         <StackPanel Orientation="Horizontal" Spacing="8">
                             <Button x:Name="CopyLogsButton" Content="Copy diagnostics" />

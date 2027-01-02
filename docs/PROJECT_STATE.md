@@ -1,10 +1,14 @@
 # Project state
 
-Saved: 2026-11-03 (Asia/Kuala_Lumpur)
+Saved: 2027-01-02 (Asia/Kuala_Lumpur)
 Project: Monitor Remote
 Repository: https://github.com/Azrinfreeman/Monitor-Remote
 Visibility: current GitHub repository settings are authoritative
 Default branch: main
+
+## Phone microphone and launcher recovery (2027-01-02)
+
+The source build supports [iPhone audio on B1](PHONE_MICROPHONE_PLAN.md) and [management connection recovery](PERSISTENT_CONNECTION_AND_SECURITY_PLAN.md). The user confirmed basic microphone operation on iPhone Safari. See [validation](VALIDATION.md) for the simulated timeout checks and remaining hardware tests.
 
 ## Persistent phone sessions and security hardening — 2026-12-24
 

@@ -5,6 +5,7 @@
     remoteActive: false,
     connection(state) {
       for (const name of ['desktop', 'audio']) window[name === 'desktop' ? 'remoteUI' : 'audioUI']?.connection(state);
+      window.phoneMic?.connection(state);
       window.powerUI?.connection(state);
     },
     health(health) {
